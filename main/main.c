@@ -105,7 +105,7 @@ static const uint8_t END_MAGIC[4]  = {0x55, 0xAA, 0x55, 0xAA};
 #define SERVO_GATE_SAFETY_TIMEOUT_MS 15000           /* Timeout an toàn: Tự đóng sau 15s nếu người không đi qua */
 
 #ifndef IR_SENSOR_PIN
-#define IR_SENSOR_PIN           48                   /* GPIO 48: Cảm biến hồng ngoại phát hiện người qua cổng */
+#define IR_SENSOR_PIN           38                   /* GPIO 38: Cảm biến hồng ngoại phát hiện người qua cổng */
 #endif
 
 #ifndef LED_GREEN_PIN

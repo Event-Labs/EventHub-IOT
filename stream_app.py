@@ -17,7 +17,7 @@ import subprocess
 import re
 import socket
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
-from urllib.parse import urlparse
+from urllib.parse import urlparse, parse_qs, urlencode
 import serial
 import requests
 
@@ -64,7 +64,7 @@ def save_env_server_config(api_url=None, iot_url=None, backend_host=None):
             DEFAULT_API_BASE_URL = u
             os.environ["EVENTHUB_API_BASE_URL"] = u
             try:
-                from urllib.parse import urlparse
+                from urllib.parse import urlparse, parse_qs, urlencode
                 p = urlparse(u)
                 if p.netloc:
                     updates["EVENTHUB_BACKEND_HOST"] = p.netloc
@@ -1270,9 +1270,12 @@ class CheckinHTTPHandler(BaseHTTPRequestHandler):
             self.serve_file(os.path.join(WEB_DIR, "index.html"), "text/html; charset=utf-8")
         elif clean_path == "/zxing.min.js":
             self.serve_file(os.path.join(WEB_DIR, "zxing.min.js"), "application/javascript")
+        elif clean_path == "/eventhub-logo.webp":
+            self.serve_file(os.path.join(WEB_DIR, "eventhub-logo.webp"), "image/webp")
+        elif clean_path == "/eventhub-mark.webp":
+            self.serve_file(os.path.join(WEB_DIR, "eventhub-mark.webp"), "image/webp")
         elif clean_path == "/favicon.ico":
-            self.send_response(204)
-            self.end_headers()
+            self.serve_file(os.path.join(WEB_DIR, "eventhub-mark.webp"), "image/webp")
         elif clean_path in ("/status", "/api/station-status"):
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -1348,7 +1351,14 @@ class CheckinHTTPHandler(BaseHTTPRequestHandler):
             })
         elif clean_path in ("/api/history", "/api/proxy/device-history"):
             parsed_url = urlparse(self.path)
-            query_str = parsed_url.query
+            raw_qs = parse_qs(parsed_url.query, keep_blank_values=False)
+            explicit_api_base = str((raw_qs.pop("api_base", [""]) or [""])[0] or "").strip().rstrip("/")
+            forward_pairs = []
+            for k, vals in raw_qs.items():
+                for v in vals:
+                    forward_pairs.append((k, v))
+            query_str = urlencode(forward_pairs)
+
             with esp32_iot_creds_lock:
                 dev_id = esp32_iot_creds.get("device_id", "")
                 dev_sec = esp32_iot_creds.get("device_secret", "")
@@ -1358,12 +1368,23 @@ class CheckinHTTPHandler(BaseHTTPRequestHandler):
                 esp_conn = esp32_device_state.get("wifi_connected", False)
                 esp_iot_url = str((esp32_device_state.get("iot") or {}).get("iot_base_url") or "").strip().rstrip("/")
 
-            with request_route_lock:
-                r_mode = request_route_mode
+            def resolve_history_iot_base():
+                if explicit_api_base and explicit_api_base.startswith(("http://", "https://")):
+                    if explicit_api_base.endswith("/iot/v1"):
+                        return explicit_api_base
+                    if explicit_api_base.endswith("/api"):
+                        return f"{explicit_api_base}/iot/v1"
+                    return f"{explicit_api_base}/api/iot/v1"
+                if DEFAULT_IOT_BASE_URL and "example.com" not in DEFAULT_IOT_BASE_URL:
+                    return DEFAULT_IOT_BASE_URL
+                if esp_iot_url:
+                    return esp_iot_url
+                return DEFAULT_IOT_BASE_URL
 
-            handled = False
-            if r_mode != "esp32" and dev_id and dev_sec:
-                iot_base = esp_iot_url if esp_iot_url else DEFAULT_IOT_BASE_URL
+            def fetch_history_via_pc():
+                if not (dev_id and dev_sec):
+                    return False
+                iot_base = resolve_history_iot_base()
                 target_url = f"{iot_base}/devices/history"
                 if query_str:
                     target_url = f"{target_url}?{query_str}"
@@ -1374,25 +1395,40 @@ class CheckinHTTPHandler(BaseHTTPRequestHandler):
                         timeout=5
                     )
                     self._send_proxied_json_response(resp.status_code, resp.content, "pc")
-                    handled = True
+                    return True
                 except Exception as e:
                     print(f"   [-] Lỗi fetch history từ PC route ({e})")
+                    return False
 
-            if not handled and esp_conn and esp_ip and esp_ip != "0.0.0.0":
+            def fetch_history_via_esp32():
+                if not (esp_conn and esp_ip and esp_ip != "0.0.0.0"):
+                    return False
                 try:
                     esp_url = f"http://{esp_ip}/api/history"
                     if query_str:
                         esp_url = f"{esp_url}?{query_str}"
                     esp_resp = requests.get(esp_url, timeout=5)
+                    if esp_resp.status_code >= 400 and dev_id and dev_sec:
+                        print(f"   [!] ESP32 /api/history trả HTTP {esp_resp.status_code}, fallback sang PC route")
+                        return False
                     self._send_proxied_json_response(esp_resp.status_code, esp_resp.content, "esp32")
-                    handled = True
+                    return True
                 except Exception as e:
                     print(f"   [-] Lỗi fetch history từ ESP32 ({e})")
+                    return False
+
+            # Luôn ưu tiên PC route khi đã có credentials để giữ trọn metadata đồng bộ chung cổng
+            # (source, actor_name, gate_name, ticket_type_name, seat) và phân trang đầy đủ
+            handled = fetch_history_via_pc()
+            if not handled:
+                handled = fetch_history_via_esp32()
 
             if not handled:
                 self.send_json_response(200, {
                     "success": True,
                     "device_id": dev_id,
+                    "shared_gate_history": False,
+                    "gate_name": None,
                     "items": [],
                     "stats": {"total_scans": 0, "ok_count": 0, "verified_count": 0, "failed_count": 0},
                     "pagination": {"page": 1, "limit": 10, "total": 0, "has_more": False}
