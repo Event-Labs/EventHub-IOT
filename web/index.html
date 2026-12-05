@@ -4,14 +4,22 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>EventHub - Quét QR & Soát Vé USB (ESP32-S3 OV5640)</title>
+  <link rel="icon" type="image/webp" href="/eventhub-mark.webp">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet">
   <script src="/zxing.min.js"></script>
   <style>
     :root {
-      --bg: #0f172a;
-      --card-bg: #1e293b;
-      --card-border: #334155;
-      --primary: #3b82f6;
-      --primary-hover: #2563eb;
+      --bg: #030712;
+      --card-bg: rgba(15, 23, 42, 0.65);
+      --card-bg-soft: rgba(30, 41, 59, 0.5);
+      --card-border: rgba(255, 255, 255, 0.08);
+      --primary: #06b6d4;
+      --primary-hover: #0891b2;
+      --secondary: #3b82f6;
+      --gold-start: #C99A47;
+      --gold-end: #E6C17A;
       --success: #10b981;
       --success-hover: #059669;
       --warning: #f59e0b;
@@ -20,12 +28,48 @@
       --text-muted: #94a3b8;
     }
 
-    * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; }
-    body { background-color: var(--bg); color: var(--text); min-height: 100vh; display: flex; flex-direction: column; }
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      scrollbar-width: thin;
+      scrollbar-color: rgba(59, 130, 246, 0.75) rgba(18, 33, 85, 0.24);
+    }
+    *::-webkit-scrollbar { width: 8px; height: 8px; }
+    *::-webkit-scrollbar-track { background: rgba(18, 33, 85, 0.24); border-radius: 999px; }
+    *::-webkit-scrollbar-thumb {
+      border: 2px solid transparent;
+      border-radius: 999px;
+      background: linear-gradient(180deg, rgba(179, 205, 224, 0.82), rgba(59, 130, 246, 0.92));
+      background-clip: content-box;
+    }
+
+    body {
+      background-color: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+    }
+
+    select {
+      color-scheme: dark;
+      background-color: #0e172a;
+      color: #f8fafc;
+    }
+    select option, select optgroup {
+      background-color: #0b1329 !important;
+      color: #ffffff !important;
+    }
 
     /* Header */
     header {
-      background: #111827;
+      background: rgba(3, 7, 18, 0.82);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
       border-bottom: 1px solid var(--card-border);
       padding: 14px 24px;
       display: flex;
@@ -34,23 +78,44 @@
       position: sticky;
       top: 0;
       z-index: 50;
+      gap: 12px;
+      flex-wrap: wrap;
     }
-    .brand { display: flex; align-items: center; gap: 12px; }
-    .brand-logo {
-      width: 38px; height: 38px; background: linear-gradient(135deg, #3b82f6, #8b5cf6);
-      border-radius: 10px; display: flex; align-items: center; justify-content: center;
-      font-weight: 900; font-size: 20px; color: white;
+    .brand { display: flex; align-items: center; gap: 14px; }
+    .brand-logo-img {
+      height: 32px;
+      width: auto;
+      display: block;
+      object-fit: contain;
+      filter: drop-shadow(0 2px 8px rgba(0, 0, 0, 0.35));
     }
-    .brand-title h1 { font-size: 18px; font-weight: 700; color: #fff; }
-    .brand-title p { font-size: 12px; color: var(--text-muted); }
+    .brand-divider {
+      width: 1px;
+      height: 26px;
+      background: rgba(255, 255, 255, 0.12);
+    }
+    .brand-title h1 {
+      font-family: 'Plus Jakarta Sans', 'Inter', sans-serif;
+      font-size: 18px;
+      font-weight: 800;
+      background: linear-gradient(135deg, #C99A47 0%, #E6C17A 100%);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+      background-clip: text;
+      color: transparent;
+    }
+    .brand-title p { font-size: 12px; color: var(--text-muted); margin-top: 1px; }
 
-    .header-status { display: flex; align-items: center; gap: 14px; }
+    .header-status { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
     .badge {
       display: inline-flex; align-items: center; gap: 6px;
-      padding: 4px 10px; border-radius: 9999px; font-size: 12px; font-weight: 600;
+      padding: 5px 11px; border-radius: 9999px; font-size: 12px; font-weight: 600;
+      backdrop-filter: blur(8px);
     }
-    .badge-usb { background: rgba(59, 130, 246, 0.15); color: #60a5fa; border: 1px solid rgba(59, 130, 246, 0.3); }
-    .badge-live { background: rgba(16, 185, 129, 0.15); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.3); }
+    .badge-usb { background: rgba(255, 255, 255, 0.04); color: #cbd5e1; border: 1px solid rgba(255, 255, 255, 0.1); }
+    .badge-live { background: rgba(255, 255, 255, 0.04); color: #cbd5e1; border: 1px solid rgba(255, 255, 255, 0.1); }
+    .badge-live .badge-dot { background: #10b981; }
+    .badge-usb .badge-dot { background: #38bdf8; }
     .badge-dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; animation: pulse 2s infinite; }
     @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.4; } }
 
@@ -84,21 +149,24 @@
     /* Cards */
     .card {
       background: var(--card-bg);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
       border: 1px solid var(--card-border);
-      border-radius: 12px;
-      padding: 18px;
-      box-shadow: 0 4px 20px rgba(0, 0, 0, 0.3);
+      border-radius: 16px;
+      padding: 20px;
+      box-shadow: 0 8px 32px rgba(0, 0, 0, 0.45);
     }
     .card-title {
+      font-family: 'Plus Jakarta Sans', 'Inter', sans-serif;
       font-size: 15px;
-      font-weight: 600;
-      color: #e2e8f0;
+      font-weight: 700;
+      color: #f8fafc;
       margin-bottom: 14px;
       display: flex;
       justify-content: space-between;
       align-items: center;
-      border-bottom: 1px solid rgba(255,255,255,0.06);
-      padding-bottom: 10px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+      padding-bottom: 12px;
     }
 
     /* Video Container */
@@ -196,24 +264,47 @@
     /* Button */
     .btn {
       padding: 9px 16px;
-      border-radius: 8px;
-      border: none;
+      border-radius: 10px;
+      border: 1px solid transparent;
       font-weight: 600;
       font-size: 13px;
       cursor: pointer;
       display: inline-flex;
       align-items: center;
+      justify-content: center;
       gap: 6px;
-      transition: background 0.15s, transform 0.1s;
+      transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
     }
-    .btn:active { transform: scale(0.98); }
-    .btn-primary { background: var(--primary); color: white; }
-    .btn-primary:hover { background: var(--primary-hover); }
-    .btn-success { background: var(--success); color: white; font-size: 15px; padding: 14px 20px; }
-    .btn-success:hover { background: var(--success-hover); }
-    .btn-danger { background: var(--danger); color: white; }
-    .btn-ghost { background: #334155; color: #cbd5e1; }
-    .btn-ghost:hover { background: #475569; }
+    .btn:active { transform: scale(0.97); }
+    .btn-primary {
+      background: #2563eb;
+      color: #ffffff;
+      border: 1px solid rgba(96, 165, 250, 0.3);
+    }
+    .btn-primary:hover {
+      background: #1d4ed8;
+    }
+    .btn-success {
+      background: #10b981;
+      color: #ffffff;
+      font-size: 15px;
+      padding: 14px 20px;
+    }
+    .btn-success:hover { background: #059669; }
+    .btn-danger {
+      background: #dc2626;
+      color: #ffffff;
+    }
+    .btn-ghost {
+      background: rgba(30, 41, 59, 0.55);
+      color: #cbd5e1;
+      border: 1px solid rgba(255, 255, 255, 0.1);
+    }
+    .btn-ghost:hover {
+      background: rgba(51, 65, 85, 0.75);
+      color: #ffffff;
+      border-color: rgba(255, 255, 255, 0.18);
+    }
     .btn-disabled { opacity: 0.5; cursor: not-allowed; pointer-events: none; }
 
     /* Forms */
@@ -221,9 +312,9 @@
     .form-group label { display: block; font-size: 12px; color: var(--text-muted); margin-bottom: 4px; }
     .form-input {
       width: 100%;
-      background: #0f172a;
-      border: 1px solid var(--card-border);
-      border-radius: 6px;
+      background: #0b1329;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 8px;
       padding: 8px 12px;
       color: white;
       font-size: 13px;
@@ -473,6 +564,282 @@
       padding: 8px 10px;
       border-bottom: 1px solid rgba(255,255,255,0.04);
       color: #cbd5e1;
+      vertical-align: middle;
+    }
+    .history-header-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .history-header-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .history-gate-badge {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 9999px;
+      background: rgba(56, 189, 248, 0.16);
+      color: #38bdf8;
+      border: 1px solid rgba(56, 189, 248, 0.35);
+    }
+    .history-filter-group {
+      display: inline-flex;
+      background: rgba(15, 23, 42, 0.7);
+      border: 1px solid var(--card-border);
+      border-radius: 6px;
+      padding: 2px;
+      gap: 2px;
+    }
+    .history-filter-btn {
+      background: transparent;
+      border: none;
+      color: var(--text-muted);
+      font-size: 11px;
+      font-weight: 600;
+      padding: 3px 8px;
+      border-radius: 4px;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .history-filter-btn:hover {
+      color: #fff;
+    }
+    .history-filter-btn.active {
+      background: rgba(59, 130, 246, 0.25);
+      color: #60a5fa;
+    }
+    .history-refresh-btn {
+      background: rgba(30, 41, 59, 0.9);
+      border: 1px solid var(--card-border);
+      color: #cbd5e1;
+      font-size: 11px;
+      font-weight: 600;
+      padding: 4px 8px;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .history-refresh-btn:hover {
+      border-color: #60a5fa;
+      color: #fff;
+    }
+    .history-source-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 7px;
+      border-radius: 9999px;
+      white-space: nowrap;
+    }
+    .history-source-staff {
+      background: rgba(16, 185, 129, 0.16);
+      color: #34d399;
+      border: 1px solid rgba(16, 185, 129, 0.35);
+    }
+    .history-source-iot {
+      background: rgba(56, 189, 248, 0.16);
+      color: #38bdf8;
+      border: 1px solid rgba(56, 189, 248, 0.35);
+    }
+    .history-pagination {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-top: 12px;
+      padding-top: 10px;
+      border-top: 1px solid var(--card-border);
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+    .history-pagination-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .history-page-select {
+      background: rgba(15, 23, 42, 0.85);
+      border: 1px solid var(--card-border);
+      color: #e2e8f0;
+      font-size: 11px;
+      font-weight: 600;
+      padding: 4px 8px;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+    .history-pagination-controls {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-wrap: wrap;
+    }
+    .history-page-btn {
+      background: rgba(30, 41, 59, 0.85);
+      border: 1px solid var(--card-border);
+      color: #cbd5e1;
+      font-size: 11px;
+      font-weight: 600;
+      min-width: 28px;
+      padding: 4px 8px;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .history-page-btn:hover:not(:disabled) {
+      border-color: #60a5fa;
+      color: #fff;
+    }
+    .history-page-btn.active {
+      background: #3b82f6;
+      border-color: #3b82f6;
+      color: #fff;
+    }
+    .history-page-btn:disabled {
+      opacity: 0.4;
+      cursor: not-allowed;
+    }
+
+    /* Assigned Event Overview Card (Clean & Minimalist) */
+    .event-overview-card {
+      background: rgba(15, 23, 42, 0.72);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      border-radius: 16px;
+      padding: 18px 22px;
+    }
+    .event-overview-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+      gap: 20px;
+      align-items: center;
+    }
+    @media (max-width: 960px) {
+      .event-overview-grid { grid-template-columns: 1fr; }
+    }
+    .event-overview-header {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 8px;
+    }
+    .event-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 10px;
+      border-radius: 9999px;
+      font-size: 11px;
+      font-weight: 600;
+      background: rgba(255, 255, 255, 0.05);
+      color: #cbd5e1;
+      border: 1px solid rgba(255, 255, 255, 0.1);
+    }
+    .event-pill.pill-active {
+      background: rgba(16, 185, 129, 0.12);
+      color: #34d399;
+      border-color: rgba(16, 185, 129, 0.28);
+    }
+    .event-pill.pill-gate {
+      background: rgba(230, 193, 122, 0.1);
+      color: #E6C17A;
+      border-color: rgba(230, 193, 122, 0.28);
+    }
+    .event-overview-title {
+      font-family: 'Plus Jakarta Sans', 'Inter', sans-serif;
+      font-size: 19px;
+      font-weight: 700;
+      color: #f8fafc;
+      line-height: 1.35;
+      margin-bottom: 10px;
+    }
+    .event-meta-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px 16px;
+      font-size: 12.5px;
+      color: #94a3b8;
+    }
+    @media (max-width: 560px) {
+      .event-meta-grid { grid-template-columns: 1fr; }
+    }
+    .event-meta-item {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+    .event-meta-item strong {
+      color: #e2e8f0;
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .event-stats-panel {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      background: rgba(10, 15, 28, 0.65);
+      border: 1px solid rgba(255, 255, 255, 0.06);
+      border-radius: 12px;
+      padding: 14px 16px;
+    }
+    .stat-tiles {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 10px;
+    }
+    .stat-tile {
+      background: rgba(255, 255, 255, 0.03);
+      border: 1px solid rgba(255, 255, 255, 0.06);
+      border-radius: 10px;
+      padding: 10px 12px;
+    }
+    .stat-tile-label {
+      font-size: 10.5px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: #94a3b8;
+      margin-bottom: 4px;
+    }
+    .stat-tile-value {
+      font-family: 'Plus Jakarta Sans', 'Inter', sans-serif;
+      font-size: 20px;
+      font-weight: 700;
+      color: #f8fafc;
+    }
+    .progress-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 12px;
+      color: #94a3b8;
+      margin-bottom: 6px;
+    }
+    .progress-header strong { color: #e2e8f0; font-weight: 600; }
+    .progress-track {
+      width: 100%;
+      height: 7px;
+      border-radius: 9999px;
+      background: rgba(255, 255, 255, 0.08);
+      overflow: hidden;
+    }
+    .progress-fill {
+      height: 100%;
+      width: 0%;
+      border-radius: 9999px;
+      background: linear-gradient(90deg, #C99A47, #E6C17A);
+      transition: width 0.35s ease;
     }
   </style>
 </head>
@@ -480,9 +847,10 @@
 
   <header>
     <div class="brand">
-      <div class="brand-logo">EH</div>
+      <img src="/eventhub-logo.webp" alt="EventHub" class="brand-logo-img">
+      <div class="brand-divider"></div>
       <div class="brand-title">
-        <h1>EventHub Check-in Station</h1>
+        <h1>Check-in Station</h1>
         <p>Hệ thống Soát vé Camera USB ESP32-S3 OV5640</p>
       </div>
     </div>
@@ -518,6 +886,63 @@
   </header>
 
   <div class="container">
+    <!-- TỔNG QUAN SỰ KIỆN ĐƯỢC PHÂN CÔNG CHECK-IN -->
+    <section class="card event-overview-card" id="assigned-event-card">
+      <div class="event-overview-grid">
+        <div>
+          <div class="event-overview-header">
+            <span class="event-pill" id="assigned-status-pill">CHỜ ĐỒNG BỘ</span>
+            <span class="event-pill pill-gate" id="assigned-gate-pill">Cổng: Toàn bộ cổng</span>
+          </div>
+          <div class="event-overview-title" id="assigned-event-name">Chờ đồng bộ sự kiện được phân công...</div>
+          <div class="event-meta-grid">
+            <div class="event-meta-item">
+              <span>Vai trò:</span>
+              <strong>Trạm IoT Check-in</strong>
+            </div>
+            <div class="event-meta-item">
+              <span>Thiết bị:</span>
+              <strong id="assigned-device-name">--</strong>
+            </div>
+            <div class="event-meta-item">
+              <span>Chế độ:</span>
+              <strong id="assigned-auto-mode">Xác nhận thủ công</strong>
+            </div>
+            <div class="event-meta-item">
+              <span>Phiên bản cấu hình:</span>
+              <strong id="assigned-config-version">--</strong>
+            </div>
+          </div>
+        </div>
+
+        <div class="event-stats-panel">
+          <div class="stat-tiles">
+            <div class="stat-tile">
+              <div class="stat-tile-label">Vé đã soát</div>
+              <div class="stat-tile-value" id="assigned-stat-ok">0</div>
+            </div>
+            <div class="stat-tile">
+              <div class="stat-tile-label">Chỉ xác thực</div>
+              <div class="stat-tile-value" id="assigned-stat-verified">0</div>
+            </div>
+            <div class="stat-tile">
+              <div class="stat-tile-label">Từ chối / Lỗi</div>
+              <div class="stat-tile-value" id="assigned-stat-failed">0</div>
+            </div>
+          </div>
+          <div>
+            <div class="progress-header">
+              <span>Tiến độ soát vé tại trạm</span>
+              <strong id="assigned-progress-label">0 / 0 lượt quét</strong>
+            </div>
+            <div class="progress-track">
+              <div class="progress-fill" id="assigned-progress-bar"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <!-- HÀNG 1: CAMERA SCANNER & THÔNG TIN VÉ (NGANG HÀNG NHAU) -->
     <div class="checkin-row">
 
@@ -538,9 +963,9 @@
         </div>
 
         <!-- BỘ CHỌN & HIỂN THỊ LUỒNG ĐỐI SOÁT (PC vs Wi-Fi ESP32) TRỰC TIẾP TRÊN CAMERA -->
-        <div style="display: flex; gap: 8px; margin-top: 10px; align-items: center; justify-content: space-between; flex-wrap: wrap; padding: 8px 12px; background: #0c172e; border-radius: 8px; border: 1px solid #1e3a8a;">
+        <div style="display: flex; gap: 8px; margin-top: 12px; align-items: center; justify-content: space-between; flex-wrap: wrap; padding: 10px 14px; background: rgba(15, 23, 42, 0.55); border-radius: 12px; border: 1px solid rgba(255, 255, 255, 0.08);">
           <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
-            <span style="font-size: 12px; font-weight: 700; color: #93c5fd;">⚡ LUỒNG ĐỐI SOÁT:</span>
+            <span style="font-size: 12px; font-weight: 600; color: #cbd5e1;">Luồng đối soát:</span>
             <button class="btn btn-primary" id="btn-route-pill-pc" style="padding: 4px 10px; font-size: 11px; font-weight: 700;" onclick="setRequestRoute('pc')">
               🌐 Mạng Máy Tính (PC USB)
             </button>
@@ -555,7 +980,7 @@
         </div>
 
         <!-- ESP32 LIVE WI-FI & LATENCY STATUS BAR (CƯỜNG ĐỘ SÓNG & ĐỘ TRỄ MẠNG ESP32) -->
-        <div id="esp-wifi-live-bar" style="display: flex; gap: 8px; margin-top: 8px; align-items: center; justify-content: space-between; flex-wrap: wrap; padding: 7px 12px; background: #071527; border-radius: 8px; border: 1px solid #0e3b66;">
+        <div id="esp-wifi-live-bar" style="display: flex; gap: 8px; margin-top: 8px; align-items: center; justify-content: space-between; flex-wrap: wrap; padding: 8px 14px; background: rgba(15, 23, 42, 0.45); border-radius: 12px; border: 1px solid rgba(255, 255, 255, 0.08);">
           <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
             <span id="esp-live-status-pill" style="display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 4px; font-size: 11px; font-weight: 700; background: rgba(239, 68, 68, 0.2); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.4);">
               <span class="badge-dot" id="esp-live-dot" style="background: #f87171;"></span>
@@ -579,7 +1004,7 @@
         </div>
 
         <!-- THANH CÔNG CỤ ĐIỀU KHIỂN NHANH (GỌN GÀNG, ĐỨNG THẲNG HÀNG VỚI THẺ VÉ) -->
-        <div style="display: flex; gap: 10px; margin-top: 8px; align-items: center; justify-content: space-between; flex-wrap: wrap; padding: 8px 12px; background: #0f172a; border-radius: 8px; border: 1px solid #1e293b;">
+        <div style="display: flex; gap: 10px; margin-top: 8px; align-items: center; justify-content: space-between; flex-wrap: wrap; padding: 8px 14px; background: rgba(30, 41, 59, 0.45); border-radius: 12px; border: 1px solid rgba(255, 255, 255, 0.08);">
           <div style="display: flex; align-items: center; gap: 6px; font-size: 12px;">
             <span style="color: #94a3b8; font-weight: 600;">🔍 Zoom:</span>
             <button class="btn btn-ghost" id="zoom-1" style="padding: 3px 8px; font-size: 11.5px; background: rgba(59,130,246,0.25); color: #60a5fa;" onclick="setDigitalZoom(1.0)">1.0x</button>
@@ -804,27 +1229,54 @@
 
       <!-- Lịch sử soát vé gần đây (Bên trái) -->
       <div class="card" id="history-card">
-        <div class="card-title">
-          <span>Lịch Sử Soát Vé Vừa Xử Lý</span>
-          <span style="font-size: 12px; color: var(--text-muted);" id="history-count">0 vé</span>
+        <div class="card-title" style="flex-wrap: wrap; gap: 8px;">
+          <div class="history-header-left">
+            <span>Lịch Sử Soát Vé Cùng Cổng</span>
+            <span id="history-gate-badge" class="history-gate-badge" style="display: none;"></span>
+          </div>
+          <div class="history-header-right">
+            <div class="history-filter-group">
+              <button type="button" id="btn-history-filter-ok" class="history-filter-btn active" onclick="setHistoryFilter('OK')">Đã Check-in (OK)</button>
+              <button type="button" id="btn-history-filter-all" class="history-filter-btn" onclick="setHistoryFilter('ALL')">Tất cả lượt quét</button>
+            </div>
+            <div class="history-filter-group">
+              <button type="button" id="btn-history-src-all" class="history-filter-btn active" onclick="setHistorySourceFilter('ALL')">Tất cả</button>
+              <button type="button" id="btn-history-src-staff" class="history-filter-btn" onclick="setHistorySourceFilter('STAFF')">Staff</button>
+              <button type="button" id="btn-history-src-iot" class="history-filter-btn" onclick="setHistorySourceFilter('IOT')">IoT</button>
+            </div>
+            <span style="font-size: 12px; color: var(--text-muted);" id="history-count">0 vé</span>
+            <button type="button" id="btn-refresh-history" class="history-refresh-btn" onclick="loadHistoryFromDatabase(false)" title="Đồng bộ lại từ cơ sở dữ liệu">↻ Làm mới</button>
+          </div>
         </div>
-        <div style="max-height: 280px; overflow-y: auto;">
+        <div style="max-height: 320px; overflow-y: auto;">
           <table class="history-table">
             <thead>
               <tr>
                 <th>Thời Gian</th>
                 <th>Người Tham Gia</th>
                 <th>Mã Vé</th>
-                <th>Vị Trí / Hạng</th>
+                <th>Hạng / Ghế</th>
+                <th>Nguồn</th>
                 <th>Trạng Thái</th>
               </tr>
             </thead>
             <tbody id="history-tbody">
               <tr>
-                <td colspan="5" style="text-align: center; color: var(--text-muted); padding: 18px;">Chưa có lượt soát vé nào trong phiên này</td>
+                <td colspan="6" style="text-align: center; color: var(--text-muted); padding: 18px;">Đang đồng bộ lịch sử soát vé từ cơ sở dữ liệu...</td>
               </tr>
             </tbody>
           </table>
+        </div>
+        <div class="history-pagination" id="history-pagination" style="display: none;">
+          <div class="history-pagination-left">
+            <span id="history-page-info">Hiển thị 0–0 / 0</span>
+            <select id="history-page-size" class="history-page-select" onchange="setHistoryPageSize(this.value)" title="Số dòng mỗi trang">
+              <option value="10" selected>10 / trang</option>
+              <option value="20">20 / trang</option>
+              <option value="50">50 / trang</option>
+            </select>
+          </div>
+          <div class="history-pagination-controls" id="history-page-buttons"></div>
         </div>
       </div>
 
@@ -1135,7 +1587,7 @@
             <!-- Cảm Biến Hồng Ngoại -->
             <div style="background: #0f172a; border-radius: 8px; padding: 10px 12px; border: 1px solid rgba(255,255,255,0.06);">
               <div style="font-size: 11px; font-weight: 700; color: #a78bfa; text-transform: uppercase; margin-bottom: 8px;">
-                📡 CẢM BIẾN IR (GPIO 48)
+                📡 CẢM BIẾN IR (GPIO 38)
               </div>
               <div style="display: flex; flex-direction: column; gap: 6px;">
                 <button class="btn btn-ghost" style="padding: 5px 8px; font-size: 11px; justify-content: center; border-color: rgba(167, 139, 250, 0.4); color: #c4b5fd;" onclick="testIrSensor()">
@@ -1158,15 +1610,6 @@
           <!-- Console phản hồi trực tiếp từ ESP32 -->
           <div id="hw-test-status" style="font-size: 11px; color: #94a3b8; background: #070d18; padding: 8px 10px; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); min-height: 20px;">
             💡 Sẵn sàng kiểm tra. Bấm các nút ở trên hoặc nhấn giữ nút BOOT trên bo mạch 3 giây để kích hoạt tự kiểm tra.
-          </div>
-
-          <!-- Hướng dẫn đấu nối & Lưu ý kỹ thuật -->
-          <div style="margin-top: 10px; font-size: 11px; color: #cbd5e1; line-height: 1.5; background: rgba(59, 130, 246, 0.08); border: 1px solid rgba(59, 130, 246, 0.2); border-radius: 6px; padding: 8px 10px;">
-            <b style="color: #60a5fa;">📌 Lưu ý kỹ thuật đấu nối phần cứng:</b><br>
-            • <b>Đèn LED Xanh:</b> Chân dài Anode (+) ➔ GPIO 41 (qua trở 220Ω-330Ω), Chân ngắn Cathode (-) ➔ GND.<br>
-            • <b>Đèn LED Đỏ:</b> Chân dài Anode (+) ➔ GPIO 42 (qua trở 220Ω-330Ω), Chân ngắn Cathode (-) ➔ GND.<br>
-            • <b>Tại sao trước đây bị đơ?</b> GPIO 41 và 42 là chân JTAG MTDI/MTMS phần cứng của ESP32-S3. Firmware mới đã cấu hình lệnh <code>gpio_reset_pin()</code> để tách triệt để 2 chân này khỏi JTAG, cho phép hoạt động như GPIO độc lập an toàn 100%.<br>
-            • <b>Điện trở đệm:</b> Bắt buộc có điện trở nối tiếp 220Ω hoặc 330Ω để tránh quá dòng làm sụt áp nguồn camera OV5640.
           </div>
         </div>
 
@@ -1207,6 +1650,15 @@
     let isVerifying = false;
     let isCheckingIn = false;
     let checkinHistory = [];
+    let historyFilter = 'OK';
+    let historySourceFilter = 'ALL';
+    let historyPage = 1;
+    let historyLimit = 10;
+    let historyTotal = 0;
+    let historyTotalPages = 1;
+    let historyLoading = false;
+    let historyGateName = '';
+    let lastHistoryDeviceActive = false;
     let lastScannedCode = '';
     let lastScannedTime = 0;
     let autoConfirmTimer = null;
@@ -1279,7 +1731,8 @@
       initStreamWatchdog();
       startQrScanningLoop();
       pollStatus();
-      loadHistoryFromDatabase();
+      loadHistoryFromDatabase(false);
+      setInterval(() => loadHistoryFromDatabase(true), 5000);
 
       // Keyboard Shortcut: Space / Enter to Check-in, Escape to Reset/Scan Next
       window.addEventListener('keydown', (e) => {
@@ -1417,7 +1870,7 @@
     async function testIrSensor() {
       const statusEl = document.getElementById('hw-test-status');
       const badge = document.getElementById('ir-sensor-badge');
-      if (statusEl) statusEl.innerText = 'Đang đọc tín hiệu cảm biến hồng ngoại (GPIO 48)...';
+      if (statusEl) statusEl.innerText = 'Đang đọc tín hiệu cảm biến hồng ngoại (GPIO 38)...';
       try {
         const res = await fetch('/api/test/ir', { method: 'POST' });
         const d = await res.json();
@@ -3178,60 +3631,263 @@
       }
     }
 
+    function formatHistoryTime(rawTime) {
+      if (!rawTime) return '--:--';
+      if (typeof rawTime === 'string' && (rawTime.includes('T') || /^\d{4}-\d{2}-\d{2}/.test(rawTime))) {
+        try {
+          const d = new Date(rawTime);
+          if (!Number.isNaN(d.getTime())) {
+            const now = new Date();
+            const timePart = d.toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+            const sameDay =
+              d.getDate() === now.getDate() &&
+              d.getMonth() === now.getMonth() &&
+              d.getFullYear() === now.getFullYear();
+            if (sameDay) return timePart;
+            const datePart = d.toLocaleDateString('vi-VN', { day: '2-digit', month: '2-digit' });
+            return `${timePart} ${datePart}`;
+          }
+        } catch (e) {}
+      }
+      return String(rawTime);
+    }
+
+    function setHistoryFilter(mode) {
+      const next = mode === 'ALL' ? 'ALL' : 'OK';
+      if (historyFilter === next) return;
+      historyFilter = next;
+      historyPage = 1;
+      const okBtn = document.getElementById('btn-history-filter-ok');
+      const allBtn = document.getElementById('btn-history-filter-all');
+      if (okBtn) okBtn.classList.toggle('active', historyFilter === 'OK');
+      if (allBtn) allBtn.classList.toggle('active', historyFilter === 'ALL');
+      loadHistoryFromDatabase(false);
+    }
+
+    function setHistorySourceFilter(src) {
+      const next = (src === 'STAFF' || src === 'IOT') ? src : 'ALL';
+      if (historySourceFilter === next) return;
+      historySourceFilter = next;
+      historyPage = 1;
+      const allBtn = document.getElementById('btn-history-src-all');
+      const staffBtn = document.getElementById('btn-history-src-staff');
+      const iotBtn = document.getElementById('btn-history-src-iot');
+      if (allBtn) allBtn.classList.toggle('active', historySourceFilter === 'ALL');
+      if (staffBtn) staffBtn.classList.toggle('active', historySourceFilter === 'STAFF');
+      if (iotBtn) iotBtn.classList.toggle('active', historySourceFilter === 'IOT');
+      loadHistoryFromDatabase(false);
+    }
+
+    function setHistoryPageSize(sizeVal) {
+      const next = Math.max(1, Math.min(50, Number(sizeVal) || 10));
+      if (historyLimit === next) return;
+      historyLimit = next;
+      historyPage = 1;
+      loadHistoryFromDatabase(false);
+    }
+
+    function goToHistoryPage(targetPage) {
+      const clamped = Math.max(1, Math.min(historyTotalPages || 1, Number(targetPage) || 1));
+      if (clamped === historyPage) return;
+      historyPage = clamped;
+      loadHistoryFromDatabase(false);
+    }
+
+    function buildHistoryPageList(current, total) {
+      if (total <= 7) {
+        const arr = [];
+        for (let i = 1; i <= total; i++) arr.push(i);
+        return arr;
+      }
+      const pages = [1];
+      const start = Math.max(2, current - 1);
+      const end = Math.min(total - 1, current + 1);
+      if (start > 2) pages.push('...');
+      for (let i = start; i <= end; i++) pages.push(i);
+      if (end < total - 1) pages.push('...');
+      pages.push(total);
+      return pages;
+    }
+
+    function renderHistoryPagination() {
+      const wrap = document.getElementById('history-pagination');
+      const infoEl = document.getElementById('history-page-info');
+      const btnsEl = document.getElementById('history-page-buttons');
+      if (!wrap || !infoEl || !btnsEl) return;
+
+      const total = Math.max(historyTotal, checkinHistory.length);
+      if (total <= 0) {
+        wrap.style.display = 'none';
+        return;
+      }
+      wrap.style.display = 'flex';
+      historyTotalPages = Math.max(1, Math.ceil(total / historyLimit));
+      const startIdx = (historyPage - 1) * historyLimit + 1;
+      const endIdx = Math.min(total, (historyPage - 1) * historyLimit + checkinHistory.length);
+      infoEl.innerText = `Hiển thị ${startIdx}–${endIdx} / ${total} (Trang ${historyPage}/${historyTotalPages})`;
+
+      const pages = buildHistoryPageList(historyPage, historyTotalPages);
+      let html = `<button type="button" class="history-page-btn" ${historyPage <= 1 ? 'disabled' : ''} onclick="goToHistoryPage(${historyPage - 1})">‹ Trước</button>`;
+      for (const p of pages) {
+        if (p === '...') {
+          html += `<span style="padding: 0 4px; color: var(--text-muted);">…</span>`;
+        } else {
+          html += `<button type="button" class="history-page-btn ${p === historyPage ? 'active' : ''}" onclick="goToHistoryPage(${p})">${p}</button>`;
+        }
+      }
+      html += `<button type="button" class="history-page-btn" ${historyPage >= historyTotalPages ? 'disabled' : ''} onclick="goToHistoryPage(${historyPage + 1})">Sau ›</button>`;
+      btnsEl.innerHTML = html;
+    }
+
     function renderHistoryTable() {
       const tbody = document.getElementById('history-tbody');
       if (!tbody) return;
       if (checkinHistory.length === 0) {
-        tbody.innerHTML = `<tr><td colspan="5" style="text-align: center; color: #64748b; padding: 20px;">Chưa có lượt quét nào</td></tr>`;
+        const emptyMsg = historyFilter === 'OK'
+          ? 'Chưa có vé nào check-in thành công ở cổng này'
+          : 'Chưa có lượt soát vé nào trong cơ sở dữ liệu';
+        tbody.innerHTML = `<tr><td colspan="6" style="text-align: center; color: #64748b; padding: 20px;">${emptyMsg}</td></tr>`;
         const countEl = document.getElementById('history-count');
         if (countEl) countEl.innerText = '0 vé';
+        renderHistoryPagination();
         return;
       }
-      tbody.innerHTML = checkinHistory.slice(0, 20).map(item => `
-        <tr>
-          <td>${escapeHtmlText(item.time)}</td>
-          <td style="font-weight: 600; color: #fff;">${escapeHtmlText(item.name)}</td>
-          <td style="font-family: monospace; color: #60a5fa;">${escapeHtmlText(item.code)}</td>
-          <td>${escapeHtmlText(item.seat || 'Tự do')}</td>
-          <td><span style="color: ${item.success !== false ? '#34d399' : '#f87171'}; font-weight: 700;">${escapeHtmlText(item.status)}</span></td>
-        </tr>
-      `).join('');
+
+      tbody.innerHTML = checkinHistory.slice(0, historyLimit).map(item => {
+        const isStaff = String(item.source || '').toUpperCase() === 'STAFF';
+        const actorLabel = item.actorName || (isStaff ? 'Staff' : 'IoT');
+        const sourceBadge = isStaff
+          ? `<span class="history-source-pill history-source-staff">👤 Staff • ${escapeHtmlText(actorLabel)}</span>`
+          : `<span class="history-source-pill history-source-iot">📡 IoT • ${escapeHtmlText(actorLabel)}</span>`;
+
+        const seatParts = [];
+        if (item.ticketTypeName) seatParts.push(item.ticketTypeName);
+        if (item.seat && item.seat !== 'Tự do') seatParts.push(item.seat);
+        const seatDisplay = seatParts.length > 0 ? seatParts.join(' • ') : (item.seat || 'Tự do');
+
+        const statusColor = item.statusKind === 'ok'
+          ? '#34d399'
+          : (item.statusKind === 'verified' ? '#fbbf24' : '#f87171');
+
+        return `
+          <tr>
+            <td style="white-space: nowrap;">${escapeHtmlText(item.time)}</td>
+            <td style="font-weight: 600; color: #fff;">${escapeHtmlText(item.name)}</td>
+            <td style="font-family: monospace; color: #60a5fa; white-space: nowrap;">${escapeHtmlText(item.code)}</td>
+            <td>${escapeHtmlText(seatDisplay)}</td>
+            <td>${sourceBadge}</td>
+            <td style="white-space: nowrap;"><span style="color: ${statusColor}; font-weight: 700;">${escapeHtmlText(item.status)}</span></td>
+          </tr>
+        `;
+      }).join('');
 
       const countEl = document.getElementById('history-count');
-      if (countEl) countEl.innerText = checkinHistory.length + ' vé';
+      if (countEl) {
+        const total = Math.max(historyTotal, checkinHistory.length);
+        countEl.innerText = historyFilter === 'OK'
+          ? `${total} vé đã check-in`
+          : `${total} lượt quét`;
+      }
+      renderHistoryPagination();
     }
 
-    async function loadHistoryFromDatabase() {
+    async function loadHistoryFromDatabase(silent = false) {
+      if (historyLoading) return;
+      historyLoading = true;
+      const refreshBtn = document.getElementById('btn-refresh-history');
+      if (!silent && refreshBtn) {
+        refreshBtn.disabled = true;
+        refreshBtn.innerText = '↻ Đang tải...';
+      }
       try {
-        const res = await fetch('/api/history?limit=20');
+        const qs = new URLSearchParams({
+          page: String(historyPage),
+          limit: String(historyLimit),
+          result: historyFilter,
+          source: historySourceFilter,
+        });
+        const configuredApiBase = (document.getElementById('api-base-url')?.value || runtimeConfig.apiBaseUrl || '').trim();
+        if (configuredApiBase && configuredApiBase.startsWith('http') && !configuredApiBase.includes('example.com')) {
+          qs.set('api_base', configuredApiBase);
+        }
+
+        const res = await fetch(`/api/history?${qs.toString()}`);
         if (!res.ok) return;
         const data = await res.json();
-        if (data && data.success && Array.isArray(data.items) && data.items.length > 0) {
-          checkinHistory = data.items.map(it => {
-            let tStr = it.scanned_at || it.time || '';
-            if (tStr && tStr.includes('T')) {
-              try { tStr = new Date(tStr).toLocaleTimeString('vi-VN'); } catch(e) {}
+        if (data && data.success && Array.isArray(data.items)) {
+          const gateBadge = document.getElementById('history-gate-badge');
+          historyGateName = data.gate_name || '';
+          if (gateBadge) {
+            if (historyGateName) {
+              gateBadge.style.display = 'inline-flex';
+              gateBadge.innerText = `🚪 Chung cổng: ${historyGateName}`;
+            } else {
+              gateBadge.style.display = 'none';
+              gateBadge.innerText = '';
             }
-            const ok = (it.result === 'OK' || it.success === true);
-            const verified = (it.result === 'VERIFIED');
-            let stText = ok ? '✓ Đã Check-in' : (verified ? '✓ Vé hợp lệ' : (it.message || it.result || 'Thất bại'));
-            return {
-              time: tStr || '--:--',
-              name: it.attendee_name || it.name || 'Khách',
-              code: it.ticket_code || it.code || 'N/A',
-              seat: it.seat || 'Tự do',
-              status: stText,
-              success: ok || verified
-            };
-          });
-          renderHistoryTable();
-          const countEl = document.getElementById('history-count');
-          if (countEl && data.stats && data.stats.total_scans !== undefined) {
-            countEl.innerText = `${data.stats.total_scans} vé (OK: ${data.stats.ok_count})`;
+          }
+
+          const hasBackendContext = Boolean(data.device_id || data.shared_gate_history || data.items.length > 0);
+          if (hasBackendContext) {
+            const pag = data.pagination || {};
+            historyTotal = Number(pag.total ?? data.items.length) || 0;
+            historyTotalPages = Math.max(1, Math.ceil(historyTotal / historyLimit));
+            if (historyPage > historyTotalPages) {
+              historyPage = historyTotalPages;
+              historyLoading = false;
+              return loadHistoryFromDatabase(silent);
+            }
+
+            checkinHistory = data.items.map(it => {
+              const rawResult = String(it.result || '').toUpperCase();
+              const isOk = rawResult === 'OK';
+              const isVerified = rawResult === 'VERIFIED';
+              let stText = isOk
+                ? '✓ Đã Check-in'
+                : (isVerified ? '👁 Chỉ xác thực' : `✗ ${it.message || it.result || 'Thất bại'}`);
+
+              const src = String(it.source || 'IOT').toUpperCase();
+              const defaultActor = src === 'STAFF'
+                ? 'Nhân viên'
+                : (latestEspData?.iot?.device_name || 'Thiết bị IoT');
+
+              return {
+                time: formatHistoryTime(it.scanned_at || it.time),
+                name: it.attendee_name || it.name || 'Khách',
+                code: it.ticket_code || it.code || 'N/A',
+                ticketTypeName: it.ticket_type_name || '',
+                seat: it.seat || 'Tự do',
+                source: src,
+                actorName: it.actor_name || defaultActor,
+                status: stText,
+                statusKind: isOk ? 'ok' : (isVerified ? 'verified' : 'error'),
+                success: isOk || isVerified
+              };
+            });
+            renderHistoryTable();
+
+            const countEl = document.getElementById('history-count');
+            if (countEl && data.stats && data.stats.total_scans !== undefined) {
+              if (historySourceFilter !== 'ALL') {
+                countEl.innerText = `${historyTotal} mục (${historySourceFilter})`;
+              } else if (historyFilter === 'OK') {
+                countEl.innerText = `${historyTotal} vé đã check-in`;
+              } else {
+                countEl.innerText = `${historyTotal} lượt (OK: ${data.stats.ok_count ?? 0})`;
+              }
+            }
+            const firstItemEvent = data.items.find(it => it.event_name)?.event_name || '';
+            updateAssignedEventSummary(latestEspData?.iot || null, data.stats || null, data.gate_name || '', firstItemEvent);
           }
         }
       } catch (err) {
         console.warn('loadHistoryFromDatabase:', err);
+      } finally {
+        historyLoading = false;
+        if (refreshBtn) {
+          refreshBtn.disabled = false;
+          refreshBtn.innerText = '↻ Làm mới';
+        }
       }
     }
 
@@ -3240,17 +3896,30 @@
       const meta = getCheckinSourceMeta(sourceKey);
       const autoUsed = Boolean(isAuto || ticket._confirmedAuto);
       const seatValue = (typeof ticket.seat === 'string') ? ticket.seat : (ticket.seat?.label || ticket.seatLabel);
+      const codeValue = ticket.ticketCode || ticket.ticket_code || 'N/A';
+      const ticketTypeValue = ticket.ticketType || ticket.ticket_type_name || ticket.ticketTypeName || '';
+      const deviceLabel = latestEspData?.iot?.device_name || meta.badge || 'Thiết bị IoT';
 
-      checkinHistory.unshift({
-        time: new Date().toLocaleTimeString('vi-VN'),
-        name: ticket.buyerName || ticket.attendee_name || ticket.buyer?.name || 'Khách',
-        code: ticket.ticketCode || ticket.ticket_code || 'N/A',
-        seat: seatValue || 'Tự do',
-        status: '✓ ' + (autoUsed ? 'Auto • ' : '') + meta.badge + ' vừa xác nhận',
-        success: true
-      });
-
-      renderHistoryTable();
+      historyPage = 1;
+      if (historySourceFilter !== 'STAFF') {
+        checkinHistory = checkinHistory.filter(item => !(item.code === codeValue && item.statusKind === 'ok' && item._optimistic));
+        checkinHistory.unshift({
+          time: new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+          name: ticket.buyerName || ticket.attendee_name || ticket.buyer?.name || 'Khách',
+          code: codeValue,
+          ticketTypeName: ticketTypeValue,
+          seat: seatValue || 'Tự do',
+          source: 'IOT',
+          actorName: deviceLabel,
+          status: '✓ ' + (autoUsed ? 'Auto • ' : '') + 'Đã Check-in',
+          statusKind: 'ok',
+          success: true,
+          _optimistic: true
+        });
+        historyTotal = Math.max(historyTotal + 1, checkinHistory.length);
+        renderHistoryTable();
+      }
+      setTimeout(() => loadHistoryFromDatabase(true), 800);
     }
 
     function resetScanState() {
@@ -3322,6 +3991,12 @@
         if (data.esp32_device) {
           latestEspData = data.esp32_device;
           updateEsp32UI(data.esp32_device, data.route_mode);
+
+          const isDeviceActiveNow = String(data.esp32_device.iot?.state || data.esp32_device.iot?.status || '').toUpperCase() === 'ACTIVE';
+          if (isDeviceActiveNow && !lastHistoryDeviceActive) {
+            loadHistoryFromDatabase(true);
+          }
+          lastHistoryDeviceActive = isDeviceActiveNow;
 
           // Tự động đồng bộ ngay kết quả soát vé từ phần cứng ESP32 lên màn hình
           const lastScan = data.esp32_device.last_scan;
@@ -3867,8 +4542,75 @@
       updateEspIotCardUI(esp.iot);
     }
 
+    let lastKnownStats = null;
+    let lastKnownGateName = '';
+    let lastKnownEventName = '';
+
+    function updateAssignedEventSummary(iot, stats = null, gateName = '', fallbackEventName = '') {
+      if (stats) lastKnownStats = stats;
+      if (gateName) lastKnownGateName = gateName;
+      if (fallbackEventName) lastKnownEventName = fallbackEventName;
+
+      const statusPill = document.getElementById('assigned-status-pill');
+      const gatePill = document.getElementById('assigned-gate-pill');
+      const nameEl = document.getElementById('assigned-event-name');
+      const devEl = document.getElementById('assigned-device-name');
+      const modeEl = document.getElementById('assigned-auto-mode');
+      const verEl = document.getElementById('assigned-config-version');
+      if (!statusPill || !nameEl) return;
+
+      const paired = Boolean(iot && iot.paired);
+      statusPill.classList.toggle('pill-active', paired);
+      statusPill.innerText = paired
+        ? 'ĐANG PHÂN CÔNG'
+        : ((iot && iot.state) ? iot.state : 'CHỜ ĐỒNG BỘ');
+
+      const resolvedGate = (iot && iot.gate_name) || lastKnownGateName || historyGateName || 'Toàn bộ cổng';
+      if (gatePill) gatePill.innerText = `Cổng: ${resolvedGate}`;
+
+      const evCode = (iot && iot.event_code) ? String(iot.event_code).trim() : '';
+
+      const evName = (iot && iot.event_name) || lastKnownEventName || (evCode ? `Sự kiện ${evCode}` : '');
+      nameEl.innerText = evName || (paired ? 'Đã kết nối — chưa gán sự kiện trên Admin' : 'Chờ đồng bộ sự kiện được phân công...');
+
+      if (devEl) devEl.innerText = (iot && (iot.device_name || iot.device_id)) || '--';
+      if (modeEl) {
+        const autoChecked = document.getElementById('auto-confirm')?.checked;
+        modeEl.innerText = autoChecked ? 'Tự động Check-in' : 'Xác nhận thủ công';
+      }
+      if (verEl) {
+        verEl.innerText = (iot && iot.config_version !== undefined && iot.config_version !== null)
+          ? `v${iot.config_version}`
+          : '--';
+      }
+
+      const activeStats = lastKnownStats;
+      if (activeStats) {
+        const okCount = Number(activeStats.ok_count || 0);
+        const verifiedCount = Number(activeStats.verified_count || 0);
+        const failedCount = Number(activeStats.failed_count || 0);
+        const totalScans = Number(activeStats.total_scans || (okCount + verifiedCount + failedCount));
+
+        const okEl = document.getElementById('assigned-stat-ok');
+        const verStatEl = document.getElementById('assigned-stat-verified');
+        const failEl = document.getElementById('assigned-stat-failed');
+        const progLabel = document.getElementById('assigned-progress-label');
+        const progBar = document.getElementById('assigned-progress-bar');
+
+        if (okEl) okEl.innerText = String(okCount);
+        if (verStatEl) verStatEl.innerText = String(verifiedCount);
+        if (failEl) failEl.innerText = String(failedCount);
+        if (progLabel) progLabel.innerText = `${okCount} / ${totalScans} lượt quét`;
+        if (progBar) {
+          const pct = totalScans > 0 ? Math.min(100, Math.round((okCount / totalScans) * 100)) : 0;
+          progBar.style.width = `${pct}%`;
+        }
+      }
+    }
+
     let iotUrlInputInitialized = false;
     function updateEspIotCardUI(iot) {
+      updateAssignedEventSummary(iot);
       const badge = document.getElementById('esp-iot-badge');
       const macEl = document.getElementById('esp-iot-mac');
       const codeEl = document.getElementById('esp-iot-code');

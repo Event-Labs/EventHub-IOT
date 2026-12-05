@@ -62,4 +62,4 @@
 #define LED_RED_PIN       42  /* Red LED Signal (GPIO 42 - ON for 60s when ticket Error/Used) */
 
 /* Infrared Obstacle Sensor (IR Beam sensor to detect person passing through gate) */
-#define IR_SENSOR_PIN     48  /* IR Obstacle Sensor OUT signal (GPIO 48, Active LOW when obstacle detected) */
+#define IR_SENSOR_PIN     38  /* IR Obstacle Sensor OUT signal (GPIO 38, Active LOW when obstacle detected) */
