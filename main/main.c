@@ -2631,7 +2631,7 @@ static esp_err_t qr_box_httpd_handler(httpd_req_t *req)
     if (g_scan_state_mutex) xSemaphoreGive(g_scan_state_mutex);
 
     char resp[128] = "{\"pts\":null}";
-    if (box_copy.valid && (xTaskGetTickCount() - box_copy.tick) < pdMS_TO_TICKS(750)) {
+    if (box_copy.valid && (xTaskGetTickCount() - box_copy.tick) < pdMS_TO_TICKS(1100)) {
         snprintf(resp, sizeof(resp),
                  "{\"ok\":%s,\"pts\":[%d,%d,%d,%d,%d,%d,%d,%d]}",
                  box_copy.decoded ? "true" : "false",
@@ -3303,9 +3303,9 @@ static const char STANDALONE_HTML[] =
 "document.getElementById('btn-ci').style.display=(ls.status==='VERIFIED'&&!d.auto_confirm&&ls.qr)?'block':'none';"
 "if(ls.seq!==undefined&&ls.seq!==lastSeq){const firstLoad=(lastSeq===-1);lastSeq=ls.seq;if(!firstLoad)loadHist(1,false);}"
 "}catch(e){}setTimeout(poll,1000);}"
-"let targetPts=null;let curPts=[0,0,0,0,0,0,0,0];let boxVis=false;let boxOk=false;let boxBusy=false;"
+"let targetPts=null;let curPts=[0,0,0,0,0,0,0,0];let boxVis=false;let boxOk=false;let boxBusy=false;let lastBoxAt=0;"
 "async function pollBox(){if(streamOn&&!boxBusy){boxBusy=true;try{const r=await fetch('/api/qr-box');const d=await r.json();"
-"if(d&&d.pts){if(!boxVis)curPts=d.pts.slice();targetPts=d.pts;boxOk=!!d.ok;boxVis=true;}else{targetPts=null;boxVis=false;}"
+"if(d&&d.pts){if(!boxVis)curPts=d.pts.slice();targetPts=d.pts;boxOk=!!d.ok;boxVis=true;lastBoxAt=Date.now();}else if(Date.now()-lastBoxAt>450){targetPts=null;boxVis=false;}"
 "}catch(e){}boxBusy=false;}setTimeout(pollBox,streamOn?85:400);}"
 "function animBox(){const poly=document.getElementById('qr-poly');if(poly){if(streamOn&&boxVis&&targetPts){"
 "for(let i=0;i<8;i++)curPts[i]+=(targetPts[i]-curPts[i])*0.38;"
@@ -3561,17 +3561,17 @@ static void camera_stream_task(void *pvParameters)
     }
 }
 
-/* Tự động đo sáng vùng trung tâm và cân lại thanh AE của OV5640 (-2..+2) khi chạy độc lập */
+/* Tự động đo sáng rộng 85% khung hình (bắt cả vùng lệch trái/phải) và cân lại thanh AE của OV5640 (-2..+2) */
 static void qr_auto_adjust_exposure(const uint8_t *gray, int w, int h, int *cur_ae_level)
 {
     if (!gray || !cur_ae_level || w < 32 || h < 32) return;
-    int x0 = w / 4, x1 = (w * 3) / 4;
-    int y0 = h / 4, y1 = (h * 3) / 4;
+    int x0 = w / 12, x1 = (w * 11) / 12;
+    int y0 = h / 12, y1 = (h * 11) / 12;
     uint32_t sum = 0, sat = 0, cnt = 0;
 
-    for (int y = y0; y < y1; y += 2) {
+    for (int y = y0; y < y1; y += 3) {
         const uint8_t *row = gray + (size_t)y * (size_t)w;
-        for (int x = x0; x < x1; x += 2) {
+        for (int x = x0; x < x1; x += 3) {
             uint8_t v = row[x];
             sum += v;
             if (v >= 245) sat++;
@@ -3584,11 +3584,11 @@ static void qr_auto_adjust_exposure(const uint8_t *gray, int w, int h, int *cur_
     uint32_t sat_pct = (sat * 100U) / cnt;
     int desired = *cur_ae_level;
 
-    if ((sat_pct >= 20U || avg > 195U) && desired > -2) {
+    if ((sat_pct >= 18U || avg > 195U) && desired > -2) {
         desired = -2;
-    } else if ((sat_pct >= 8U || avg > 165U) && desired > -2) {
+    } else if ((sat_pct >= 6U || avg > 165U) && desired > -2) {
         desired--;
-    } else if (avg < 70U && sat_pct < 3U && desired < 2) {
+    } else if (avg < 65U && sat_pct < 2U && desired < 2) {
         desired++;
     }
 
@@ -3688,6 +3688,9 @@ static void standalone_qr_task(void *pvParameters)
     uint32_t scan_cycle = 0;
     TickType_t last_web_jpg_tick = 0;
     int cur_ae_level = -1;
+    bool roi_active = false;
+    int roi_x0 = 0, roi_y0 = 0;
+    TickType_t roi_last_tick = 0;
     bool resources_ready = false;
     bool logged_gray_direct = false;
 
@@ -3745,6 +3748,8 @@ static void standalone_qr_task(void *pvParameters)
 
         int src_w = 0, src_h = 0;
         bool use_direct_gray = (fb->format == PIXFORMAT_GRAYSCALE);
+        bool used_roi_1to1 = false;
+        int crop_x0 = 0, crop_y0 = 0;
         struct quirc *active_ctx = NULL;
         uint8_t *gray = NULL;
         int qw = 0, qh = 0;
@@ -3758,7 +3763,38 @@ static void standalone_qr_task(void *pvParameters)
                     logged_gray_direct = true;
                     ESP_LOGI(TAG, "Standalone QR zero-copy GRAYSCALE %dx%d directly from DMA fb!", src_w, src_h);
                 }
-                {
+                bool lock_valid = roi_active && src_w >= 640 && src_h >= 480 &&
+                                  (xTaskGetTickCount() - roi_last_tick) < pdMS_TO_TICKS(800);
+                uint32_t sweep = cyc % 4U;
+                bool sweep_side_1to1 = (!lock_valid && src_w >= 640 && src_h >= 480 && (sweep == 1U || sweep == 2U));
+
+                if (lock_valid || sweep_side_1to1) {
+                    if (fast_w != 320 || fast_h != 240) {
+                        if (quirc_resize(qr_ctx_fast, 320, 240) == 0) {
+                            fast_w = 320;
+                            fast_h = 240;
+                        }
+                    }
+                    if (fast_w == 320 && fast_h == 240) {
+                        used_roi_1to1 = true;
+                        if (lock_valid) {
+                            crop_x0 = roi_x0;
+                            crop_y0 = roi_y0;
+                        } else {
+                            roi_active = false;
+                            crop_x0 = (sweep == 1U) ? 0 : (src_w - 320);
+                            crop_y0 = (src_h - 240) / 2;
+                        }
+                        active_ctx = qr_ctx_fast;
+                        gray = quirc_begin(active_ctx, &qw, &qh);
+                        if (gray) {
+                            for (int y = 0; y < 240; y++) {
+                                memcpy(gray + (size_t)y * 320U, fb->buf + (size_t)(crop_y0 + y) * (size_t)src_w + crop_x0, 320U);
+                            }
+                        }
+                    }
+                } else {
+                    roi_active = false;
                     bool gray_downsample_2x = (src_w >= 640 && src_h >= 480);
                     int target_w = gray_downsample_2x ? (src_w / 2) : src_w;
                     int target_h = gray_downsample_2x ? (src_h / 2) : src_h;
@@ -3893,7 +3929,7 @@ static void standalone_qr_task(void *pvParameters)
                 qr_auto_adjust_exposure(gray, qw, qh, &cur_ae_level);
             }
             if (!invert_pass && (cyc % 4U) != 3U) {
-                qr_apply_sram_tile_threshold(gray, qw, qh, 8, 7);
+                qr_apply_sram_tile_threshold(gray, qw, qh, 15, 12);
             }
             quirc_end(active_ctx);
             int dec_ms = (int)((esp_timer_get_time() - t_dec_start) / 1000LL);
@@ -3910,8 +3946,8 @@ static void standalone_qr_task(void *pvParameters)
                     next_box.decoded = false;
                     next_box.tick = xTaskGetTickCount();
                     for (int k = 0; k < 4; k++) {
-                        int nx = (qr_code->corners[k].x * 1000) / qw;
-                        int ny = (qr_code->corners[k].y * 1000) / qh;
+                        int nx = used_roi_1to1 ? (((crop_x0 + qr_code->corners[k].x) * 1000) / src_w) : ((qr_code->corners[k].x * 1000) / qw);
+                        int ny = used_roi_1to1 ? (((crop_y0 + qr_code->corners[k].y) * 1000) / src_h) : ((qr_code->corners[k].y * 1000) / qh);
                         if (nx < 0) nx = 0; else if (nx > 1000) nx = 1000;
                         if (ny < 0) ny = 0; else if (ny > 1000) ny = 1000;
                         next_box.pts[k * 2] = nx;
@@ -3929,8 +3965,8 @@ static void standalone_qr_task(void *pvParameters)
                         next_box.decoded = true;
                         next_box.tick = xTaskGetTickCount();
                         for (int k = 0; k < 4; k++) {
-                            int nx = (qr_code->corners[k].x * 1000) / qw;
-                            int ny = (qr_code->corners[k].y * 1000) / qh;
+                            int nx = used_roi_1to1 ? (((crop_x0 + qr_code->corners[k].x) * 1000) / src_w) : ((qr_code->corners[k].x * 1000) / qw);
+                            int ny = used_roi_1to1 ? (((crop_y0 + qr_code->corners[k].y) * 1000) / src_h) : ((qr_code->corners[k].y * 1000) / qh);
                             if (nx < 0) nx = 0; else if (nx > 1000) nx = 1000;
                             if (ny < 0) ny = 0; else if (ny > 1000) ny = 1000;
                             next_box.pts[k * 2] = nx;
@@ -3968,6 +4004,11 @@ static void standalone_qr_task(void *pvParameters)
                     if (y0 < 0) y0 = 0;
                     if (y0 > src_h - 240) y0 = src_h - 240;
 
+                    roi_active = true;
+                    roi_x0 = x0;
+                    roi_y0 = y0;
+                    roi_last_tick = xTaskGetTickCount();
+
                     for (int attempt = 0; attempt < 2 && detected_code[0] == '\0'; attempt++) {
                         uint8_t *roi_gray = quirc_begin(active_ctx, &qw, &qh);
                         if (!roi_gray || qw != 320 || qh != 240) break;
@@ -3975,7 +4016,7 @@ static void standalone_qr_task(void *pvParameters)
                             memcpy(roi_gray + (size_t)y * 320U, fb->buf + (size_t)(y0 + y) * (size_t)src_w + x0, 320U);
                         }
                         if (attempt == 1) {
-                            qr_apply_sram_tile_threshold(roi_gray, 320, 240, 6, 6);
+                            qr_apply_sram_tile_threshold(roi_gray, 320, 240, 14, 10);
                         }
                         quirc_end(active_ctx);
                         int rcount = quirc_count(active_ctx);
@@ -4007,6 +4048,36 @@ static void standalone_qr_task(void *pvParameters)
                         }
                     }
                 }
+            } else if (used_roi_1to1 && !has_box) {
+                roi_active = false;
+            } else if (use_direct_gray && has_box && src_w >= 640 && src_h >= 480) {
+                int min_x = 1000, max_x = 0, min_y = 1000, max_y = 0;
+                for (int k = 0; k < 4; k++) {
+                    int px = next_box.pts[k * 2];
+                    int py = next_box.pts[k * 2 + 1];
+                    if (px < min_x) min_x = px;
+                    if (px > max_x) max_x = px;
+                    if (py < min_y) min_y = py;
+                    if (py > max_y) max_y = py;
+                }
+                int box_w640 = ((max_x - min_x) * src_w) / 1000;
+                int box_h640 = ((max_y - min_y) * src_h) / 1000;
+                if (box_w640 <= 300 && box_h640 <= 220) {
+                    int cx = (((min_x + max_x) / 2) * src_w) / 1000;
+                    int cy = (((min_y + max_y) / 2) * src_h) / 1000;
+                    int x0 = cx - 160;
+                    int y0 = cy - 120;
+                    if (x0 < 0) x0 = 0;
+                    if (x0 > src_w - 320) x0 = src_w - 320;
+                    if (y0 < 0) y0 = 0;
+                    if (y0 > src_h - 240) y0 = src_h - 240;
+                    roi_active = true;
+                    roi_x0 = x0;
+                    roi_y0 = y0;
+                    roi_last_tick = xTaskGetTickCount();
+                } else {
+                    roi_active = false;
+                }
             }
 
             if (use_direct_gray) {
@@ -4018,7 +4089,7 @@ static void standalone_qr_task(void *pvParameters)
             if (g_scan_state_mutex) xSemaphoreTake(g_scan_state_mutex, portMAX_DELAY);
             if (has_box) {
                 s_qr_box = next_box;
-            } else if (s_qr_box.valid && (xTaskGetTickCount() - s_qr_box.tick) > pdMS_TO_TICKS(750)) {
+            } else if (s_qr_box.valid && (xTaskGetTickCount() - s_qr_box.tick) > pdMS_TO_TICKS(1100)) {
                 s_qr_box.valid = false;
             }
             if (g_scan_state_mutex) xSemaphoreGive(g_scan_state_mutex);

@@ -3173,6 +3173,29 @@
       return '🎯 Đang hiển thị: ' + code + ' • Camera sẵn sàng quét vé tiếp';
     }
 
+    function extractCheckedInByName(val) {
+      if (!val) return '';
+      if (typeof val === 'string') return val.trim();
+      if (typeof val === 'object') {
+        return String(val.name || val.full_name || val.display_name || val.email || '').trim();
+      }
+      return String(val).trim();
+    }
+
+    function resolveIotActorLabel(actorName, rawServerBy = '') {
+      const cleanActor = String(actorName || '').trim();
+      const cleanRaw = extractCheckedInByName(rawServerBy);
+      const deviceName = String(latestEspData?.iot?.device_name || '').trim();
+
+      if (cleanActor && cleanActor.toLowerCase() !== cleanRaw.toLowerCase() && cleanActor !== 'Nhân sự') {
+        return /iot|esp32|thiết bị/i.test(cleanActor) ? cleanActor : `Thiết bị IoT (${cleanActor})`;
+      }
+      if (deviceName && deviceName.toLowerCase() !== cleanRaw.toLowerCase()) {
+        return /iot|esp32|thiết bị/i.test(deviceName) ? deviceName : `Thiết bị IoT (${deviceName})`;
+      }
+      return 'Thiết bị IoT';
+    }
+
     // Chuẩn hóa dữ liệu vé đồng bộ 100% với logic StaffQrCheckInPage.jsx & IoT API của EventHub
     function normalizeTicket(ticket) {
       if (!ticket) return null;
@@ -3216,7 +3239,10 @@
         ? (ticket.checkedInAt || ticket.checked_in_at || t.checked_in_at || t.checkedInAt)
         : (t.checked_in_at || t.checkedInAt || ticket.checkedInAt || ticket.checked_in_at)) || null;
       const checkedInBy = (ticket._normalized && ticket.checkedInBy)
-        || t.checked_in_by?.name || t.checked_in_by?.email || t.checkedInBy || ticket.checkedInBy || 'Thiết bị IoT';
+        || extractCheckedInByName(ticket.checkedInBy)
+        || extractCheckedInByName(t.checked_in_by)
+        || extractCheckedInByName(t.checkedInBy)
+        || 'Thiết bị IoT';
 
       return {
         id: t.id || ticket.id || ticketCode,
@@ -3245,11 +3271,16 @@
       return !s || s === 'khách' || s === 'khách tham dự' || s === 'không rõ' || s === 'đang xác thực...' || s === '--';
     }
 
-    // Tự động lấy tên người mua (attendee_name) & thời gian soát thực tế từ /api/history của thiết bị IoT nếu scan API chỉ trả tối giản
+    // Tự động lấy tên người mua (attendee_name), thời gian & nguồn soát vé thực tế từ /api/history của thiết bị IoT nếu scan API chỉ trả tối giản hoặc gán nhầm chủ thiết bị
     async function enrichTicketFromDeviceHistory(ticketCode) {
       if (!ticketCode) return;
       try {
-        const res = await fetch('/api/history?limit=8');
+        const qs = new URLSearchParams({ limit: '50' });
+        const configuredApiBase = (document.getElementById('api-base-url')?.value || runtimeConfig.apiBaseUrl || '').trim();
+        if (configuredApiBase && configuredApiBase.startsWith('http') && !configuredApiBase.includes('example.com')) {
+          qs.set('api_base', configuredApiBase);
+        }
+        const res = await fetch(`/api/history?${qs.toString()}`);
         if (!res.ok) return;
         const hdata = await res.json();
         if (!hdata || !hdata.success || !Array.isArray(hdata.items)) return;
@@ -3267,10 +3298,31 @@
               buyerEl.innerText = realName;
             }
           }
-          if (okScan && okScan.scanned_at && currentTicket.status === 'USED' && !currentTicket._confirmedSource) {
+          if (okScan && currentTicket.status === 'USED' && !currentTicket._confirmedSource) {
+            if (okScan.scanned_at) {
+              currentTicket.checked_in_at = okScan.scanned_at;
+              currentTicket.checkedInAt = okScan.scanned_at;
+            }
+            const checkedTime = currentTicket.checkedInAt || currentTicket.checked_in_at || okScan.scanned_at;
+            const timeStr = checkedTime ? formatDateTime(checkedTime) : 'Đã soát vé';
             const timeEl = document.getElementById('t-checkin-time');
-            const timeStr = formatDateTime(okScan.scanned_at);
-            if (timeEl) timeEl.innerText = timeStr;
+            if (timeEl && okScan.scanned_at) timeEl.innerText = timeStr;
+
+            const src = String(okScan.source || 'IOT').toUpperCase();
+            const rawServerBy = extractCheckedInByName(currentTicket.raw?.checked_in_by || currentTicket.checkedInBy);
+            const resolvedActor = (src === 'STAFF')
+              ? (String(okScan.actor_name || '').trim() || rawServerBy || 'Nhân sự')
+              : resolveIotActorLabel(okScan.actor_name || okScan.device_name, rawServerBy);
+
+            currentTicket.checkedInBy = resolvedActor;
+            const warningBox = document.getElementById('checkin-warning');
+            if (warningBox) {
+              setCheckinBanner(
+                warningBox,
+                'danger',
+                `⚠️ <b>Vé đã được check-in lúc:</b> <b>${escapeHtmlText(timeStr)}</b> bởi <b>${escapeHtmlText(resolvedActor)}</b>.`
+              );
+            }
           }
         }
       } catch (e) {}
@@ -3321,6 +3373,23 @@
       if (seat && typeof seat === 'object') seat = seat.label || seat.name || `${seat.row_label || ''}${seat.seat_number || ''}` || '--';
       if (!seat) seat = '--';
 
+      const histOk = Array.isArray(checkinHistory)
+        ? checkinHistory.find(h => (h.code === code || h.ticketCode === code || h.id === code) && (h.statusKind === 'ok' || h.success))
+        : null;
+      const rawCheckedInBy = extractCheckedInByName(sub?.checked_in_by || sub?.checkedInBy || data?.checked_in_by || data?.checkedInBy);
+      const apiSource = String(sub?.checked_in_source || sub?.checkin_source || sub?.source || data?.checked_in_source || data?.source || '').toUpperCase();
+      let resolvedCheckedInBy = rawCheckedInBy || 'Thiết bị IoT';
+      if (apiSource === 'IOT') {
+        resolvedCheckedInBy = resolveIotActorLabel(sub?.actor_name || data?.actor_name || sub?.device_name || data?.device_name, rawCheckedInBy);
+      } else if (histOk) {
+        const histSrc = String(histOk.source || '').toUpperCase();
+        if (histSrc === 'IOT') {
+          resolvedCheckedInBy = resolveIotActorLabel(histOk.actorName, rawCheckedInBy);
+        } else if (histSrc === 'STAFF' && histOk.actorName) {
+          resolvedCheckedInBy = histOk.actorName;
+        }
+      }
+
       return {
         id: sub?.id || sub?.ticket_id || sub?.ticketId || parsed?.ticket_id || parsed?.id || code,
         ticket_code: code,
@@ -3328,7 +3397,7 @@
         status: status,
         checked_in_at: sub?.checked_in_at || sub?.checkedInAt || data?.checked_in_at || data?.checkedInAt || (status === 'USED' ? new Date().toISOString() : null),
         checkedInAt: sub?.checked_in_at || sub?.checkedInAt || data?.checked_in_at || data?.checkedInAt || (status === 'USED' ? new Date().toISOString() : null),
-        checkedInBy: sub?.checked_in_by || sub?.checkedInBy || data?.checked_in_by || data?.checkedInBy || 'Thiết bị IoT',
+        checkedInBy: resolvedCheckedInBy,
         attendee_name: buyerName,
         attendee_email: buyerEmail,
         buyerName: buyerName,
@@ -4392,6 +4461,7 @@
                 } else if (scanRes === 'USED') {
                   resolved.status = 'USED';
                   displayTicket(resolved, false, { allowAutoConfirm: false });
+                  enrichTicketFromDeviceHistory(resolved.ticketCode || scanQr);
                   playBeep('error');
                   isVerifying = false;
                 }
