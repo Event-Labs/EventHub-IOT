@@ -1894,6 +1894,19 @@ class CheckinHTTPHandler(BaseHTTPRequestHandler):
                 "message": ("Có vật cản/người chắn tia hồng ngoại!" if detected else "Đường đi thông thoáng (không có vật cản).") if ok else "Chưa gửi được lệnh tới ESP32."
             })
 
+        elif clean_path == "/api/test/oled":
+            passed = int(body.get("passed", 5))
+            total = int(body.get("total", 5))
+            cmd = f"TEST:OLED:{passed}:{total}"
+            http_payload = {"device": "oled", "passed": passed, "total": total}
+            ok, via, acked, _ = send_esp32_uart_or_http(cmd, None, "/api/test", http_payload, wait_timeout=0.3)
+            self.send_json_response(200, {
+                "success": ok,
+                "via": via,
+                "command": cmd,
+                "message": "Đã hiển thị kết quả kiểm tra lên màn hình OLED!" if ok else "Chưa gửi được lệnh tới ESP32."
+            })
+
         elif clean_path == "/api/test/all":
             cmd = "TEST:ALL"
             http_payload = {"device": "all"}
