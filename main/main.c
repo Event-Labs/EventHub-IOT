@@ -943,6 +943,8 @@ static esp_err_t optimizeOV5640Registers(sensor_t *s)
     s->set_gain_ctrl(s, 1);
     s->set_whitebal(s, 1);
     s->set_aec2(s, 1);
+    s->set_reg(s, 0x3a00, 0x20, 0x20); /* Enable 50/60Hz Anti-Banding Filter */
+    s->set_reg(s, 0x3c00, 0x04, 0x04); /* Lock 50Hz AC light frequency (VN) */
     s->set_ae_level(s, -1);
     s->set_contrast(s, 1);
     s->set_brightness(s, 0);
@@ -2629,7 +2631,7 @@ static esp_err_t qr_box_httpd_handler(httpd_req_t *req)
     if (g_scan_state_mutex) xSemaphoreGive(g_scan_state_mutex);
 
     char resp[128] = "{\"pts\":null}";
-    if (box_copy.valid && (xTaskGetTickCount() - box_copy.tick) < pdMS_TO_TICKS(450)) {
+    if (box_copy.valid && (xTaskGetTickCount() - box_copy.tick) < pdMS_TO_TICKS(750)) {
         snprintf(resp, sizeof(resp),
                  "{\"ok\":%s,\"pts\":[%d,%d,%d,%d,%d,%d,%d,%d]}",
                  box_copy.decoded ? "true" : "false",
@@ -3193,7 +3195,7 @@ static const char STANDALONE_HTML[] =
 "<h2 style='margin:0 0 10px'>EventHub ESP32-S3 (Độc Lập)</h2>"
 "<div id='cam-wrap' style='position:relative;width:100%;border-radius:8px;overflow:hidden;'>"
 "<img id='cam-stream' alt='Live Video Stream' style='display:block;'>"
-"<svg id='qr-overlay' viewBox='0 0 1000 1000' preserveAspectRatio='none' style='position:absolute;inset:0;width:100%;height:100%;pointer-events:none;'><polygon id='qr-poly' fill='none' stroke='none' stroke-width='10' stroke-linejoin='round'/></svg>"
+"<svg id='qr-overlay' viewBox='0 0 1000 1000' preserveAspectRatio='none' style='position:absolute;inset:0;width:100%;height:100%;pointer-events:none;'><polygon id='qr-poly' fill='none' stroke='none' stroke-width='4' stroke-linejoin='round'/></svg>"
 "</div>"
 "<div class='row' style='margin-top:8px'>"
 "<span id='stream-lbl' style='font-size:12px;color:#34d399'>Stream: Đang BẬT</span>"
@@ -3890,7 +3892,7 @@ static void standalone_qr_task(void *pvParameters)
             if (!invert_pass && (cyc % 2U) == 0U) {
                 qr_auto_adjust_exposure(gray, qw, qh, &cur_ae_level);
             }
-            if (pass_mode == 0U) {
+            if (!invert_pass && (cyc % 4U) != 3U) {
                 qr_apply_sram_tile_threshold(gray, qw, qh, 8, 7);
             }
             quirc_end(active_ctx);
@@ -3966,13 +3968,14 @@ static void standalone_qr_task(void *pvParameters)
                     if (y0 < 0) y0 = 0;
                     if (y0 > src_h - 240) y0 = src_h - 240;
 
-                    uint8_t *roi_gray = quirc_begin(active_ctx, &qw, &qh);
-                    if (roi_gray && qw == 320 && qh == 240) {
+                    for (int attempt = 0; attempt < 2 && detected_code[0] == '\0'; attempt++) {
+                        uint8_t *roi_gray = quirc_begin(active_ctx, &qw, &qh);
+                        if (!roi_gray || qw != 320 || qh != 240) break;
                         for (int y = 0; y < 240; y++) {
                             memcpy(roi_gray + (size_t)y * 320U, fb->buf + (size_t)(y0 + y) * (size_t)src_w + x0, 320U);
                         }
-                        if (pass_mode != 0U) {
-                            qr_apply_sram_tile_threshold(roi_gray, 320, 240, 8, 7);
+                        if (attempt == 1) {
+                            qr_apply_sram_tile_threshold(roi_gray, 320, 240, 6, 6);
                         }
                         quirc_end(active_ctx);
                         int rcount = quirc_count(active_ctx);
@@ -4015,7 +4018,7 @@ static void standalone_qr_task(void *pvParameters)
             if (g_scan_state_mutex) xSemaphoreTake(g_scan_state_mutex, portMAX_DELAY);
             if (has_box) {
                 s_qr_box = next_box;
-            } else if (s_qr_box.valid && (xTaskGetTickCount() - s_qr_box.tick) > pdMS_TO_TICKS(500)) {
+            } else if (s_qr_box.valid && (xTaskGetTickCount() - s_qr_box.tick) > pdMS_TO_TICKS(750)) {
                 s_qr_box.valid = false;
             }
             if (g_scan_state_mutex) xSemaphoreGive(g_scan_state_mutex);
