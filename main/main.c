@@ -133,6 +133,7 @@ static bool g_wifi_connected = false;
 static char g_wifi_ip[16] = "0.0.0.0";
 static int8_t g_wifi_rssi = 0;
 static httpd_handle_t g_http_server = NULL;
+static httpd_handle_t g_stream_httpd = NULL;
 static volatile bool g_wifi_connecting_now = false;
 static volatile uint32_t g_wifi_last_attempt_tick = 0;
 static volatile uint32_t g_wifi_bg_fails = 0;
@@ -172,15 +173,21 @@ static volatile bool g_iot_pending_auto_sync = false;
 static char g_iot_last_err[96] = "";
 
 #define SNAP_JPG_MAX_BYTES 131072
-#define SNAP_GRAY_MAX_BYTES (640 * 480)
-static uint8_t *s_snap_jpg_buf = NULL;
-static size_t s_snap_jpg_len = 0;
-static uint8_t *s_snap_gray_buf = NULL;
-static uint16_t s_snap_gray_w = 0;
-static uint16_t s_snap_gray_h = 0;
-static volatile bool s_snap_is_gray = false;
-static volatile bool s_snap_requested = false;
-static volatile bool s_snap_ready = false;
+static SemaphoreHandle_t s_cam_fb_mutex = NULL;
+static uint8_t *s_web_jpg_buf = NULL;
+static size_t s_web_jpg_len = 0;
+static volatile int s_web_stream_clients = 0;
+static volatile bool s_web_jpg_ready = false;
+static volatile bool s_web_stream_enabled = true;
+static SemaphoreHandle_t s_web_jpg_mutex = NULL;
+
+typedef struct {
+    bool valid;
+    bool decoded;
+    TickType_t tick;
+    int pts[8];
+} qr_box_state_t;
+static qr_box_state_t s_qr_box = {0};
 
 typedef struct {
     char qr[128];
@@ -818,6 +825,28 @@ static void hw_test_task(void *pvParameters)
     vTaskDelete(NULL);
 }
 
+static void oled_test_feedback_task(void *pvParameters)
+{
+    int packed = (int)(intptr_t)pvParameters;
+    int passed = (packed >> 8) & 0xFF;
+    int total = packed & 0xFF;
+    if (total <= 0) total = 5;
+    char sub[32];
+    snprintf(sub, sizeof(sub), "PHAN CUNG %d/%d", passed, total);
+    oled_show_ticket_status((passed >= total) ? OLED_TICKET_OK : OLED_TICKET_NET_ERR,
+                            (passed >= total) ? "TEST PASS" : "TEST FAIL",
+                            sub);
+    vTaskDelay(pdMS_TO_TICKS(3000));
+    oled_show_ticket_status(OLED_TICKET_IDLE, "", NULL);
+    vTaskDelete(NULL);
+}
+
+static void trigger_oled_test_result(int passed, int total)
+{
+    int packed = ((passed & 0xFF) << 8) | (total & 0xFF);
+    xTaskCreate(oled_test_feedback_task, "oled_test_fb", 4096, (void *)(intptr_t)packed, 3, NULL);
+}
+
 void trigger_hardware_selftest(void)
 {
     xTaskCreate(hw_test_task, "hw_test_task", 3072, NULL, 5, NULL);
@@ -899,7 +928,7 @@ static esp_err_t optimizeOV5640Registers(sensor_t *s)
     ESP_LOGI(TAG, ">> Applying OV5640 Hardware ISP registers (Sharpening & AEC) <<");
 
     s->set_reg(s, 0x5308, 0xFF, 0x65); /* Manual Sharpness */
-    s->set_reg(s, 0x5302, 0xFF, 0x3F); /* Max sharpening strength */
+    s->set_reg(s, 0x5302, 0xFF, 0x20); /* Balanced sharpening without halo ringing */
     s->set_reg(s, 0x5300, 0xFF, 0x08);
     s->set_reg(s, 0x5301, 0xFF, 0x30);
 
@@ -914,12 +943,12 @@ static esp_err_t optimizeOV5640Registers(sensor_t *s)
     s->set_gain_ctrl(s, 1);
     s->set_whitebal(s, 1);
     s->set_aec2(s, 1);
-    s->set_ae_level(s, -2);
-    s->set_contrast(s, 0);
+    s->set_ae_level(s, -1);
+    s->set_contrast(s, 1);
     s->set_brightness(s, 0);
     s->set_saturation(s, 0);
     s->set_denoise(s, 1);
-    s->set_gainceiling(s, GAINCEILING_4X);
+    s->set_gainceiling(s, GAINCEILING_8X);
     s->set_vflip(s, 1);
     s->set_hmirror(s, 0);
 
@@ -2310,7 +2339,7 @@ static esp_err_t fetchDeviceHistory(int page, int limit, const char *result_filt
 }
 
 /* ============================================================================
- * 6. WEB SERVER ĐỘC LẬP TRÊN ESP32 (PORT 80)
+ * 6. WEB SERVER ĐỘC LẬP TRÊN ESP32 (PORT 80 & STREAM PORT 81)
  * ============================================================================ */
 #define PART_BOUNDARY "123456789000000000000987654321"
 static const char* _STREAM_CONTENT_TYPE = "multipart/x-mixed-replace;boundary=" PART_BOUNDARY;
@@ -2319,57 +2348,57 @@ static const char* _STREAM_PART = "Content-Type: image/jpeg\r\nContent-Length: %
 
 static esp_err_t jpg_stream_httpd_handler(httpd_req_t *req)
 {
-    camera_fb_t *fb = NULL;
+    if (!s_web_stream_enabled) {
+        httpd_resp_set_status(req, "503 Service Unavailable");
+        return httpd_resp_send(req, "Stream disabled", HTTPD_RESP_USE_STRLEN);
+    }
     esp_err_t res = ESP_OK;
     char part_buf[64];
+    uint8_t *tx_buf = (uint8_t *)heap_caps_malloc(SNAP_JPG_MAX_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!tx_buf) return httpd_resp_send_500(req);
 
     res = httpd_resp_set_type(req, _STREAM_CONTENT_TYPE);
-    if (res != ESP_OK) return res;
+    if (res != ESP_OK) {
+        free(tx_buf);
+        return res;
+    }
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-cache, no-store, must-revalidate");
 
-    while (true) {
-        fb = esp_camera_fb_get();
-        if (!fb) {
-            res = ESP_FAIL;
-            break;
+    s_web_stream_clients++;
+    while (s_web_stream_enabled) {
+        size_t tx_len = 0;
+        for (int w = 0; w < 30 && !s_web_jpg_ready && s_web_stream_enabled; w++) {
+            vTaskDelay(pdMS_TO_TICKS(10));
         }
-
-        uint8_t *jpg_buf = fb->buf;
-        size_t jpg_len = fb->len;
-        bool jpg_alloc = false;
-
-        if (fb->format != PIXFORMAT_JPEG) {
-            jpg_buf = NULL;
-            jpg_len = 0;
-            if (!frame2jpg(fb, 75, &jpg_buf, &jpg_len) || !jpg_buf || jpg_len < 4) {
-                esp_camera_fb_return(fb);
-                fb = NULL;
-                if (jpg_buf) free(jpg_buf);
-                vTaskDelay(pdMS_TO_TICKS(10));
-                continue;
+        if (!s_web_stream_enabled) break;
+        if (s_web_jpg_ready && s_web_jpg_buf && s_web_jpg_mutex) {
+            if (xSemaphoreTake(s_web_jpg_mutex, pdMS_TO_TICKS(30)) == pdTRUE) {
+                if (s_web_jpg_ready && s_web_jpg_len >= 4 && s_web_jpg_len <= SNAP_JPG_MAX_BYTES) {
+                    memcpy(tx_buf, s_web_jpg_buf, s_web_jpg_len);
+                    tx_len = s_web_jpg_len;
+                    s_web_jpg_ready = false;
+                }
+                xSemaphoreGive(s_web_jpg_mutex);
             }
-            jpg_alloc = true;
         }
-
-        if (res == ESP_OK) {
-            res = httpd_resp_send_chunk(req, _STREAM_BOUNDARY, strlen(_STREAM_BOUNDARY));
+        if (tx_len < 4) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+            continue;
         }
+        res = httpd_resp_send_chunk(req, _STREAM_BOUNDARY, strlen(_STREAM_BOUNDARY));
         if (res == ESP_OK) {
-            size_t hlen = snprintf(part_buf, 64, _STREAM_PART, (uint32_t)jpg_len);
+            size_t hlen = snprintf(part_buf, 64, _STREAM_PART, (uint32_t)tx_len);
             res = httpd_resp_send_chunk(req, part_buf, hlen);
         }
         if (res == ESP_OK) {
-            res = httpd_resp_send_chunk(req, (const char *)jpg_buf, jpg_len);
+            res = httpd_resp_send_chunk(req, (const char *)tx_buf, tx_len);
         }
-        if (jpg_alloc && jpg_buf) {
-            free(jpg_buf);
-        }
-        esp_camera_fb_return(fb);
-        fb = NULL;
-
         if (res != ESP_OK) break;
-        vTaskDelay(pdMS_TO_TICKS(10));
+        vTaskDelay(pdMS_TO_TICKS(25));
     }
+    if (s_web_stream_clients > 0) s_web_stream_clients--;
+    free(tx_buf);
     return res;
 }
 
@@ -2592,6 +2621,26 @@ static void build_iot_status_json_fragment(char *buf, size_t buf_max)
     if (g_iot_mutex) xSemaphoreGive(g_iot_mutex);
 }
 
+static esp_err_t qr_box_httpd_handler(httpd_req_t *req)
+{
+    qr_box_state_t box_copy;
+    if (g_scan_state_mutex) xSemaphoreTake(g_scan_state_mutex, portMAX_DELAY);
+    box_copy = s_qr_box;
+    if (g_scan_state_mutex) xSemaphoreGive(g_scan_state_mutex);
+
+    char resp[128] = "{\"pts\":null}";
+    if (box_copy.valid && (xTaskGetTickCount() - box_copy.tick) < pdMS_TO_TICKS(450)) {
+        snprintf(resp, sizeof(resp),
+                 "{\"ok\":%s,\"pts\":[%d,%d,%d,%d,%d,%d,%d,%d]}",
+                 box_copy.decoded ? "true" : "false",
+                 box_copy.pts[0], box_copy.pts[1], box_copy.pts[2], box_copy.pts[3],
+                 box_copy.pts[4], box_copy.pts[5], box_copy.pts[6], box_copy.pts[7]);
+    }
+    httpd_resp_set_type(req, "application/json");
+    send_cors_headers(req);
+    return httpd_resp_send(req, resp, strlen(resp));
+}
+
 static esp_err_t status_httpd_handler(httpd_req_t *req)
 {
     char *json_response = (char *)malloc(2816);
@@ -2613,9 +2662,20 @@ static esp_err_t status_httpd_handler(httpd_req_t *req)
     json_escape_copy(g_wifi_ssid, esc_ssid, sizeof(esc_ssid));
 
     standalone_scan_state_t scan_copy;
+    qr_box_state_t box_copy;
     if (g_scan_state_mutex) xSemaphoreTake(g_scan_state_mutex, portMAX_DELAY);
     scan_copy = s_last_scan;
+    box_copy = s_qr_box;
     if (g_scan_state_mutex) xSemaphoreGive(g_scan_state_mutex);
+
+    char box_frag[128] = "null";
+    if (box_copy.valid && (xTaskGetTickCount() - box_copy.tick) < pdMS_TO_TICKS(700)) {
+        snprintf(box_frag, sizeof(box_frag),
+                 "{\"ok\":%s,\"pts\":[%d,%d,%d,%d,%d,%d,%d,%d]}",
+                 box_copy.decoded ? "true" : "false",
+                 box_copy.pts[0], box_copy.pts[1], box_copy.pts[2], box_copy.pts[3],
+                 box_copy.pts[4], box_copy.pts[5], box_copy.pts[6], box_copy.pts[7]);
+    }
 
     json_escape_copy(scan_copy.qr, esc_qr, sizeof(esc_qr));
     json_escape_copy(scan_copy.message, esc_msg, sizeof(esc_msg));
@@ -2624,7 +2684,7 @@ static esp_err_t status_httpd_handler(httpd_req_t *req)
     snprintf(json_response, 2816,
              "{\"status\":\"ok\",\"device\":\"ESP32-S3 OV5640\",\"wifi_connected\":%s,\"ip\":\"%s\",\"rssi\":%d,\"ssid\":\"%s\","
              "\"wifi_profiles_count\":%d,\"auto_confirm\":%s,\"standalone_active\":%s,\"mode\":\"standalone\","
-             "\"iot\":%s,"
+             "\"iot\":%s,\"qr_box\":%s,"
              "\"last_scan\":{\"qr\":\"%s\",\"status\":\"%s\",\"message\":\"%s\",\"seq\":%lu,\"auto_checked_in\":%s}}",
              g_wifi_connected ? "true" : "false",
              g_wifi_ip,
@@ -2634,6 +2694,7 @@ static esp_err_t status_httpd_handler(httpd_req_t *req)
              g_auto_confirm ? "true" : "false",
              !is_pc_usb_active() ? "true" : "false",
              iot_frag,
+             box_frag,
              esc_qr,
              scan_copy.status,
              esc_msg,
@@ -3130,7 +3191,14 @@ static const char STANDALONE_HTML[] =
 "input{width:100%;box-sizing:border-box;background:#1e293b;color:#f8fafc;border:1px solid #475569;border-radius:6px;padding:7px;margin-top:6px;}"
 "</style></head><body><div class='box'>"
 "<h2 style='margin:0 0 10px'>EventHub ESP32-S3 (Độc Lập)</h2>"
-"<img src='/stream' alt='Live Video Stream'>"
+"<div id='cam-wrap' style='position:relative;width:100%;border-radius:8px;overflow:hidden;'>"
+"<img id='cam-stream' alt='Live Video Stream' style='display:block;'>"
+"<svg id='qr-overlay' viewBox='0 0 1000 1000' preserveAspectRatio='none' style='position:absolute;inset:0;width:100%;height:100%;pointer-events:none;'><polygon id='qr-poly' fill='none' stroke='none' stroke-width='10' stroke-linejoin='round'/></svg>"
+"</div>"
+"<div class='row' style='margin-top:8px'>"
+"<span id='stream-lbl' style='font-size:12px;color:#34d399'>Stream: Đang BẬT</span>"
+"<button id='btn-stream' class='btn' style='padding:5px 12px;font-size:12px;background:#ef4444' onclick='toggleStream()'>Tắt Stream (Ưu tiên QR)</button>"
+"</div>"
 "<div><span class='badge' id='b-wifi'>Wi-Fi Đang Hoạt Động</span>"
 "<span class='badge' id='b-iot' style='background:rgba(59,130,246,0.2);color:#93c5fd'>IoT: Đang kiểm tra...</span></div>"
 "<div class='card' id='iot-card'><div style='color:#94a3b8;font-size:11px'>ĐỊNH DANH & SỰ KIỆN ĐƯỢC GÁN (ADMIN)</div>"
@@ -3179,8 +3247,12 @@ static const char STANDALONE_HTML[] =
 "<button class='btn' style='background:#334155;flex:1;padding:4px;font-size:11px' onclick='testDev(\"green\",0);testDev(\"red\",0)'>⚫ Tắt LED</button>"
 "<button class='btn' style='background:#334155;flex:1;padding:4px;font-size:11px' onclick='testDev(\"servo\",0)'>🚪 Đóng Servo 0°</button></div></div>"
 "</div><script>"
-"let lastQr='';let lastSeq=-1;let busyAuto=0;let iotUrlInit=false;"
+"let lastQr='';let lastSeq=-1;let busyAuto=0;let iotUrlInit=false;let streamOn=true;"
 "let hPage=1;let hLimit=5;let hFilter='ALL';let hHasMore=false;"
+"async function toggleStream(){streamOn=!streamOn;const img=document.getElementById('cam-stream');const lbl=document.getElementById('stream-lbl');const btn=document.getElementById('btn-stream');"
+"try{await fetch('/api/stream-toggle',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled:streamOn})});}catch(e){}"
+"if(streamOn){document.getElementById('cam-wrap').style.display='block';img.style.display='block';img.src=location.protocol+'//'+location.hostname+':81/stream?t='+Date.now();lbl.innerText='Stream: Đang BẬT';lbl.style.color='#34d399';btn.innerText='Tắt Stream (Ưu tiên QR)';btn.style.background='#ef4444';}"
+"else{img.src='';document.getElementById('cam-wrap').style.display='none';targetPts=null;boxVis=false;document.getElementById('qr-poly').setAttribute('points','');lbl.innerText='Stream: Đã TẮT (Ưu tiên 100% giải mã QR)';lbl.style.color='#93c5fd';btn.innerText='Bật Stream';btn.style.background='#10b981';}}"
 "async function testDev(d,s){try{await fetch('/api/test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({device:d,state:(s!==undefined?s:1),angle:(s===0?0:90),duration:120})});}catch(e){}}"
 "function esc(s){return String(s||'').replace(/[&<>\"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":'&#39;'}[m]));}"
 "function fmtT(s){if(!s)return '';const d=new Date(s);if(!isNaN(d.getTime()))return d.toLocaleTimeString('vi-VN',{hour:'2-digit',minute:'2-digit'})+' '+d.toLocaleDateString('vi-VN',{day:'2-digit',month:'2-digit'});return s;}"
@@ -3228,8 +3300,39 @@ static const char STANDALONE_HTML[] =
 "document.getElementById('scan-card').className='card'+(ls.status==='CONFIRMED'?' ok':'');"
 "document.getElementById('btn-ci').style.display=(ls.status==='VERIFIED'&&!d.auto_confirm&&ls.qr)?'block':'none';"
 "if(ls.seq!==undefined&&ls.seq!==lastSeq){const firstLoad=(lastSeq===-1);lastSeq=ls.seq;if(!firstLoad)loadHist(1,false);}"
-"}catch(e){}setTimeout(poll,1000);}poll();loadHist(1,false);"
+"}catch(e){}setTimeout(poll,1000);}"
+"let targetPts=null;let curPts=[0,0,0,0,0,0,0,0];let boxVis=false;let boxOk=false;let boxBusy=false;"
+"async function pollBox(){if(streamOn&&!boxBusy){boxBusy=true;try{const r=await fetch('/api/qr-box');const d=await r.json();"
+"if(d&&d.pts){if(!boxVis)curPts=d.pts.slice();targetPts=d.pts;boxOk=!!d.ok;boxVis=true;}else{targetPts=null;boxVis=false;}"
+"}catch(e){}boxBusy=false;}setTimeout(pollBox,streamOn?85:400);}"
+"function animBox(){const poly=document.getElementById('qr-poly');if(poly){if(streamOn&&boxVis&&targetPts){"
+"for(let i=0;i<8;i++)curPts[i]+=(targetPts[i]-curPts[i])*0.38;"
+"poly.setAttribute('points',curPts[0].toFixed(1)+','+curPts[1].toFixed(1)+' '+curPts[2].toFixed(1)+','+curPts[3].toFixed(1)+' '+curPts[4].toFixed(1)+','+curPts[5].toFixed(1)+' '+curPts[6].toFixed(1)+','+curPts[7].toFixed(1));"
+"poly.setAttribute('stroke',boxOk?'#10b981':'#f59e0b');"
+"poly.setAttribute('fill',boxOk?'rgba(16,185,129,0.14)':'rgba(245,158,11,0.14)');"
+"}else{poly.setAttribute('points','');poly.setAttribute('stroke','none');poly.setAttribute('fill','none');}}"
+"requestAnimationFrame(animBox);}"
+"document.getElementById('cam-stream').src=location.protocol+'//'+location.hostname+':81/stream';"
+"poll();pollBox();requestAnimationFrame(animBox);loadHist(1,false);"
 "</script></body></html>";
+
+static esp_err_t stream_toggle_httpd_handler(httpd_req_t *req)
+{
+    char buf[128];
+    int ret = httpd_req_recv(req, buf, sizeof(buf) - 1);
+    bool enabled = !s_web_stream_enabled;
+    if (ret > 0) {
+        buf[ret] = '\0';
+        extract_json_bool(buf, "enabled", &enabled);
+    }
+    s_web_stream_enabled = enabled;
+    if (!enabled) s_web_jpg_ready = false;
+    char resp[96];
+    snprintf(resp, sizeof(resp), "{\"success\":true,\"enabled\":%s}", enabled ? "true" : "false");
+    httpd_resp_set_type(req, "application/json");
+    send_cors_headers(req);
+    return httpd_resp_send(req, resp, strlen(resp));
+}
 
 static esp_err_t servo_control_httpd_handler(httpd_req_t *req)
 {
@@ -3294,6 +3397,13 @@ static esp_err_t test_hardware_httpd_handler(httpd_req_t *req)
         bool blocked = is_ir_obstacle_detected();
         snprintf(resp, sizeof(resp), "{\"success\":true,\"device\":\"ir\",\"detected\":%s,\"state\":%d}",
                  blocked ? "true" : "false", blocked ? 1 : 0);
+    } else if (strcmp(dev, "oled") == 0) {
+        int passed = 5;
+        int total = 5;
+        extract_json_int(buf, "passed", &passed);
+        extract_json_int(buf, "total", &total);
+        trigger_oled_test_result(passed, total);
+        snprintf(resp, sizeof(resp), "{\"success\":true,\"device\":\"oled\",\"passed\":%d,\"total\":%d}", passed, total);
     } else if (strcmp(dev, "all") == 0) {
         trigger_hardware_selftest();
         snprintf(resp, sizeof(resp), "{\"success\":true,\"device\":\"all\",\"message\":\"Self-test sequence started\"}");
@@ -3319,14 +3429,15 @@ static void start_standalone_webserver(void)
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = 80;
     config.ctrl_port = 32768;
-    config.max_open_sockets = 6;
+    config.max_open_sockets = 5;
+    config.lru_purge_enable = true;
     config.max_uri_handlers = 28;
     config.stack_size = 12288;
 
     if (httpd_start(&g_http_server, &config) == ESP_OK) {
         const httpd_uri_t uris[] = {
-            { .uri = "/stream",           .method = HTTP_GET,     .handler = jpg_stream_httpd_handler,     .user_ctx = NULL },
             { .uri = "/status",           .method = HTTP_GET,     .handler = status_httpd_handler,         .user_ctx = NULL },
+            { .uri = "/api/qr-box",       .method = HTTP_GET,     .handler = qr_box_httpd_handler,         .user_ctx = NULL },
             { .uri = "/api/iot-status",   .method = HTTP_GET,     .handler = iot_status_httpd_handler,     .user_ctx = NULL },
             { .uri = "/api/iot-status",   .method = HTTP_OPTIONS, .handler = cors_options_httpd_handler,   .user_ctx = NULL },
             { .uri = "/api/iot-config",   .method = HTTP_POST,    .handler = iot_config_httpd_handler,     .user_ctx = NULL },
@@ -3347,6 +3458,8 @@ static void start_standalone_webserver(void)
             { .uri = "/api/servo",        .method = HTTP_OPTIONS, .handler = cors_options_httpd_handler,   .user_ctx = NULL },
             { .uri = "/api/test",         .method = HTTP_POST,    .handler = test_hardware_httpd_handler,   .user_ctx = NULL },
             { .uri = "/api/test",         .method = HTTP_OPTIONS, .handler = cors_options_httpd_handler,   .user_ctx = NULL },
+            { .uri = "/api/stream-toggle",.method = HTTP_POST,    .handler = stream_toggle_httpd_handler,   .user_ctx = NULL },
+            { .uri = "/api/stream-toggle",.method = HTTP_OPTIONS, .handler = cors_options_httpd_handler,   .user_ctx = NULL },
             { .uri = "/",                 .method = HTTP_GET,     .handler = index_httpd_handler,          .user_ctx = NULL },
         };
         for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) {
@@ -3354,6 +3467,20 @@ static void start_standalone_webserver(void)
         }
 
         ESP_LOGI(TAG, "Standalone Web Server running at http://%s:80", g_wifi_ip);
+    }
+
+    if (!g_stream_httpd) {
+        httpd_config_t scfg = HTTPD_DEFAULT_CONFIG();
+        scfg.server_port = 81;
+        scfg.ctrl_port = 32769;
+        scfg.max_open_sockets = 2;
+        scfg.lru_purge_enable = true;
+        scfg.stack_size = 8192;
+        if (httpd_start(&g_stream_httpd, &scfg) == ESP_OK) {
+            const httpd_uri_t s_uri = { .uri = "/stream", .method = HTTP_GET, .handler = jpg_stream_httpd_handler, .user_ctx = NULL };
+            httpd_register_uri_handler(g_stream_httpd, &s_uri);
+            ESP_LOGI(TAG, "Standalone MJPEG Stream Server running at http://%s:81/stream", g_wifi_ip);
+        }
     }
 }
 
@@ -3368,53 +3495,22 @@ static void camera_stream_task(void *pvParameters)
     vTaskDelay(pdMS_TO_TICKS(400));
 
     while (1) {
-        camera_fb_t *fb = esp_camera_fb_get();
-        if (!fb) {
-            vTaskDelay(pdMS_TO_TICKS(10));
+        bool need_uart = is_pc_usb_active() || xTaskGetTickCount() < pdMS_TO_TICKS(4000);
+        if (!need_uart) {
+            /* Khi chạy độc lập (rút USB), nhường hoàn toàn camera + bus PSRAM cho standalone_qr_task */
+            vTaskDelay(pdMS_TO_TICKS(100));
             continue;
         }
 
-        /* Chế độ GRAYSCALE (tự cứu hộ khi cáp camera đứt chân D1):
-         * 1. Cấp ảnh xám thô không nén (640x480 lossless) trực tiếp cho quét QR độc lập -> bỏ qua esp_jpeg_decode (vốn không hỗ trợ Grayscale JPEG), tăng tốc gấp 5 lần!
-         * 2. Chỉ nén SW-JPEG khi cắm USB stream lên PC (khi chạy nguồn ngoài độc lập không tốn CPU nén JPEG). */
-        if (fb->format == PIXFORMAT_GRAYSCALE) {
-            size_t expected_len = (size_t)fb->width * (size_t)fb->height;
-            if (s_snap_requested && !s_snap_ready && s_snap_gray_buf &&
-                fb->width > 0 && fb->height > 0 &&
-                expected_len <= SNAP_GRAY_MAX_BYTES && fb->len >= expected_len) {
-                memcpy(s_snap_gray_buf, fb->buf, expected_len);
-                s_snap_gray_w = (uint16_t)fb->width;
-                s_snap_gray_h = (uint16_t)fb->height;
-                s_snap_is_gray = true;
-                s_snap_ready = true;
-                s_snap_requested = false;
-            }
+        if (s_cam_fb_mutex && xSemaphoreTake(s_cam_fb_mutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+            vTaskDelay(pdMS_TO_TICKS(5));
+            continue;
+        }
 
-            if (is_pc_usb_active() || xTaskGetTickCount() < pdMS_TO_TICKS(15000)) {
-                uint8_t *jpg_buf = NULL;
-                size_t jpg_len = 0;
-                bool ok = frame2jpg(fb, 72, &jpg_buf, &jpg_len);
-                /* Trả buffer DMA ngay sau khi nén xong để cảm biến chụp khung kế tiếp song song khi truyền UART */
-                esp_camera_fb_return(fb);
-                fb = NULL;
-                if (ok && jpg_buf && jpg_len >= 4 && jpg_buf[0] == 0xFF && jpg_buf[1] == 0xD8) {
-                    uint32_t payload_len = (uint32_t)jpg_len;
-                    if (g_uart_mutex) xSemaphoreTake(g_uart_mutex, portMAX_DELAY);
-                    uart_write_bytes(UART_PORT_NUM, (const char *)SYNC_MAGIC, 4);
-                    uart_write_bytes(UART_PORT_NUM, (const char *)&payload_len, 4);
-                    uart_write_bytes(UART_PORT_NUM, (const char *)&frame_seq, 4);
-                    uart_write_bytes(UART_PORT_NUM, (const char *)jpg_buf, jpg_len);
-                    uart_write_bytes(UART_PORT_NUM, (const char *)END_MAGIC, 4);
-                    if (g_uart_mutex) xSemaphoreGive(g_uart_mutex);
-                    frame_seq++;
-                }
-                if (jpg_buf) free(jpg_buf);
-            } else {
-                esp_camera_fb_return(fb);
-                fb = NULL;
-            }
-            int delay_ms = is_pc_usb_active() ? 1 : 25;
-            vTaskDelay(pdMS_TO_TICKS(delay_ms));
+        camera_fb_t *fb = esp_camera_fb_get();
+        if (!fb) {
+            if (s_cam_fb_mutex) xSemaphoreGive(s_cam_fb_mutex);
+            vTaskDelay(pdMS_TO_TICKS(10));
             continue;
         }
 
@@ -3434,30 +3530,21 @@ static void camera_stream_task(void *pvParameters)
             }
             esp_camera_fb_return(fb);
             fb = NULL;
+            if (s_cam_fb_mutex) xSemaphoreGive(s_cam_fb_mutex);
         }
 
         if (jpg_buf && jpg_len >= 4 && jpg_buf[0] == 0xFF && jpg_buf[1] == 0xD8) {
-            if (s_snap_requested && !s_snap_ready && s_snap_jpg_buf && jpg_len <= SNAP_JPG_MAX_BYTES) {
-                memcpy(s_snap_jpg_buf, jpg_buf, jpg_len);
-                s_snap_jpg_len = jpg_len;
-                s_snap_is_gray = false;
-                s_snap_ready = true;
-                s_snap_requested = false;
-            }
+            uint32_t payload_len = (uint32_t)jpg_len;
 
-            if (is_pc_usb_active() || xTaskGetTickCount() < pdMS_TO_TICKS(15000)) {
-                uint32_t payload_len = (uint32_t)jpg_len;
+            if (g_uart_mutex) xSemaphoreTake(g_uart_mutex, portMAX_DELAY);
+            uart_write_bytes(UART_PORT_NUM, (const char *)SYNC_MAGIC, 4);
+            uart_write_bytes(UART_PORT_NUM, (const char *)&payload_len, 4);
+            uart_write_bytes(UART_PORT_NUM, (const char *)&frame_seq, 4);
+            uart_write_bytes(UART_PORT_NUM, (const char *)jpg_buf, jpg_len);
+            uart_write_bytes(UART_PORT_NUM, (const char *)END_MAGIC, 4);
+            if (g_uart_mutex) xSemaphoreGive(g_uart_mutex);
 
-                if (g_uart_mutex) xSemaphoreTake(g_uart_mutex, portMAX_DELAY);
-                uart_write_bytes(UART_PORT_NUM, (const char *)SYNC_MAGIC, 4);
-                uart_write_bytes(UART_PORT_NUM, (const char *)&payload_len, 4);
-                uart_write_bytes(UART_PORT_NUM, (const char *)&frame_seq, 4);
-                uart_write_bytes(UART_PORT_NUM, (const char *)jpg_buf, jpg_len);
-                uart_write_bytes(UART_PORT_NUM, (const char *)END_MAGIC, 4);
-                if (g_uart_mutex) xSemaphoreGive(g_uart_mutex);
-
-                frame_seq++;
-            }
+            frame_seq++;
         }
 
         if (jpg_alloc && jpg_buf) {
@@ -3465,154 +3552,389 @@ static void camera_stream_task(void *pvParameters)
         }
         if (fb) {
             esp_camera_fb_return(fb);
+            if (s_cam_fb_mutex) xSemaphoreGive(s_cam_fb_mutex);
         }
-        int delay_ms = (is_pc_usb_active() && g_camera_sw_jpeg_mode) ? 1 : (is_pc_usb_active() ? 5 : 12);
+        int delay_ms = g_camera_sw_jpeg_mode ? 1 : 5;
         vTaskDelay(pdMS_TO_TICKS(delay_ms));
+    }
+}
+
+/* Tự động đo sáng vùng trung tâm và cân lại thanh AE của OV5640 (-2..+2) khi chạy độc lập */
+static void qr_auto_adjust_exposure(const uint8_t *gray, int w, int h, int *cur_ae_level)
+{
+    if (!gray || !cur_ae_level || w < 32 || h < 32) return;
+    int x0 = w / 4, x1 = (w * 3) / 4;
+    int y0 = h / 4, y1 = (h * 3) / 4;
+    uint32_t sum = 0, sat = 0, cnt = 0;
+
+    for (int y = y0; y < y1; y += 2) {
+        const uint8_t *row = gray + (size_t)y * (size_t)w;
+        for (int x = x0; x < x1; x += 2) {
+            uint8_t v = row[x];
+            sum += v;
+            if (v >= 245) sat++;
+            cnt++;
+        }
+    }
+    if (cnt == 0) return;
+
+    uint32_t avg = sum / cnt;
+    uint32_t sat_pct = (sat * 100U) / cnt;
+    int desired = *cur_ae_level;
+
+    if ((sat_pct >= 20U || avg > 195U) && desired > -2) {
+        desired = -2;
+    } else if ((sat_pct >= 8U || avg > 165U) && desired > -2) {
+        desired--;
+    } else if (avg < 70U && sat_pct < 3U && desired < 2) {
+        desired++;
+    }
+
+    if (desired != *cur_ae_level) {
+        sensor_t *s = esp_camera_sensor_get();
+        if (s && s->set_ae_level) {
+            s->set_ae_level(s, desired);
+            *cur_ae_level = desired;
+        }
+    }
+}
+
+/* Phân ngưỡng cục bộ siêu nhẹ dùng lưới ô 16x16 (300 byte trong Internal SRAM) -> 0 đọc/ghi PSRAM phụ,
+ * tách nét QR trên màn hình điện thoại sáng gắt hoặc nền phòng tối chỉ trong ~1-2ms. */
+static void qr_apply_sram_tile_threshold(uint8_t *gray, int w, int h, int t_pct, int min_diff)
+{
+    if (!gray || w < 32 || h < 32 || w > 320 || h > 240) return;
+    uint8_t tile_mean[15][20];
+    uint8_t smooth_mean[15][20];
+    int gw = w >> 4;
+    int gh = h >> 4;
+    if (gw > 20) gw = 20;
+    if (gh > 15) gh = 15;
+
+    for (int gy = 0; gy < gh; gy++) {
+        int by = gy << 4;
+        for (int gx = 0; gx < gw; gx++) {
+            int bx = gx << 4;
+            uint32_t s = 0;
+            for (int dy = 0; dy < 16; dy += 4) {
+                const uint8_t *p = gray + (size_t)(by + dy) * (size_t)w + bx;
+                s += p[0] + p[4] + p[8] + p[12];
+            }
+            tile_mean[gy][gx] = (uint8_t)((s + 8U) >> 4);
+        }
+    }
+
+    for (int gy = 0; gy < gh; gy++) {
+        int y0 = (gy > 0) ? gy - 1 : 0;
+        int y1 = (gy + 1 < gh) ? gy + 1 : gh - 1;
+        for (int gx = 0; gx < gw; gx++) {
+            int x0 = (gx > 0) ? gx - 1 : 0;
+            int x1 = (gx + 1 < gw) ? gx + 1 : gw - 1;
+            uint32_t s = 0, cnt = 0;
+            for (int yy = y0; yy <= y1; yy++) {
+                for (int xx = x0; xx <= x1; xx++) {
+                    s += tile_mean[yy][xx];
+                    cnt++;
+                }
+            }
+            smooth_mean[gy][gx] = (uint8_t)(s / cnt);
+        }
+    }
+
+    const uint32_t keep_pct = (uint32_t)(100 - t_pct);
+    for (int y = 0; y < h; y++) {
+        int fy = (y >= 8) ? (y - 8) : 0;
+        int gy0 = fy >> 4;
+        if (gy0 >= gh) gy0 = gh - 1;
+        int gy1 = (gy0 + 1 < gh) ? (gy0 + 1) : gy0;
+        uint32_t wy = (uint32_t)(fy & 15);
+        uint32_t iwy = 16U - wy;
+        const uint8_t *r0 = smooth_mean[gy0];
+        const uint8_t *r1 = smooth_mean[gy1];
+        uint8_t *prow = gray + (size_t)y * (size_t)w;
+
+        for (int x = 0; x < w; x++) {
+            int fx = (x >= 8) ? (x - 8) : 0;
+            int gx0 = fx >> 4;
+            if (gx0 >= gw) gx0 = gw - 1;
+            int gx1 = (gx0 + 1 < gw) ? (gx0 + 1) : gx0;
+            uint32_t wx = (uint32_t)(fx & 15);
+            uint32_t iwx = 16U - wx;
+            uint32_t top = (uint32_t)r0[gx0] * iwx + (uint32_t)r0[gx1] * wx;
+            uint32_t bot = (uint32_t)r1[gx0] * iwx + (uint32_t)r1[gx1] * wx;
+            uint32_t mean = (top * iwy + bot * wy + 128U) >> 8;
+            uint32_t v = prow[x];
+            prow[x] = ((v * 100U < mean * keep_pct) && ((int)mean - (int)v >= min_diff)) ? 10 : 245;
+        }
     }
 }
 
 static void standalone_qr_task(void *pvParameters)
 {
     uint8_t *rgb_buf = NULL;
-    size_t rgb_cap = 640 * 480 * 3;
-    struct quirc *qr_ctx = NULL;
+    uint8_t *jpeg_work_buf = NULL;
+    size_t rgb_cap = 320 * 240 * 3;
+    const size_t jpeg_work_size = 4096;
+    struct quirc *qr_ctx_fast = NULL;
     struct quirc_code *qr_code = NULL;
     struct quirc_data *qr_data = NULL;
-    int cur_w = 0, cur_h = 0;
+    int fast_w = 320, fast_h = 240;
 
     char last_code[128] = "";
     TickType_t last_code_tick = 0;
-    uint32_t last_code_cooldown_ms = 8000;
+    uint32_t last_code_cooldown_ms = 6000;
     uint32_t scan_cycle = 0;
+    TickType_t last_web_jpg_tick = 0;
+    int cur_ae_level = -1;
     bool resources_ready = false;
     bool logged_gray_direct = false;
 
     while (1) {
-        if (is_pc_usb_active() || !g_wifi_connected || !is_iot_device_paired_active()) {
-            vTaskDelay(pdMS_TO_TICKS(350));
+        if (is_pc_usb_active() || !g_wifi_connected || !is_iot_device_paired_active() ||
+            xTaskGetTickCount() < pdMS_TO_TICKS(4200)) {
+            vTaskDelay(pdMS_TO_TICKS(300));
             continue;
         }
 
         if (!resources_ready) {
-            if (!s_snap_jpg_buf) {
-                s_snap_jpg_buf = (uint8_t *)heap_caps_malloc(SNAP_JPG_MAX_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (!g_camera_sw_jpeg_mode) {
+                rgb_buf = (uint8_t *)heap_caps_malloc(rgb_cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                jpeg_work_buf = (uint8_t *)heap_caps_malloc(jpeg_work_size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+                if (!jpeg_work_buf) {
+                    jpeg_work_buf = (uint8_t *)heap_caps_malloc(jpeg_work_size, MALLOC_CAP_DEFAULT);
+                }
             }
-            if (!s_snap_gray_buf) {
-                s_snap_gray_buf = (uint8_t *)heap_caps_malloc(SNAP_GRAY_MAX_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-            }
-            rgb_buf = (uint8_t *)heap_caps_malloc(rgb_cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
             qr_code = (struct quirc_code *)heap_caps_calloc(1, sizeof(struct quirc_code), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
             qr_data = (struct quirc_data *)heap_caps_calloc(1, sizeof(struct quirc_data), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-            qr_ctx = quirc_new();
+            qr_ctx_fast = quirc_new();
 
-            if (!s_snap_jpg_buf || !s_snap_gray_buf || !rgb_buf || !qr_code || !qr_data || !qr_ctx) {
+            if ((!g_camera_sw_jpeg_mode && (!rgb_buf || !jpeg_work_buf)) ||
+                !qr_code || !qr_data || !qr_ctx_fast) {
                 ESP_LOGE(TAG, "Standalone QR PSRAM init failed!");
                 vTaskDelay(pdMS_TO_TICKS(2000));
                 continue;
             }
-            if (quirc_resize(qr_ctx, 640, 480) < 0) {
-                ESP_LOGE(TAG, "quirc_resize(640,480) failed!");
+            if (quirc_resize(qr_ctx_fast, fast_w, fast_h) < 0) {
+                ESP_LOGE(TAG, "quirc_resize init failed!");
                 vTaskDelay(pdMS_TO_TICKS(2000));
                 continue;
             }
-            cur_w = 640;
-            cur_h = 480;
             resources_ready = true;
-            ESP_LOGI(TAG, "Standalone onboard QR scanner armed (auto_confirm=%d, sw_gray=%d).",
-                     g_auto_confirm ? 1 : 0, g_camera_sw_jpeg_mode ? 1 : 0);
+            ESP_LOGI(TAG, "Standalone SRAM-Tile 320x240 QR armed on Core 1 (sw_gray=%d).", g_camera_sw_jpeg_mode ? 1 : 0);
         }
 
-        s_snap_is_gray = false;
-        s_snap_ready = false;
-        s_snap_requested = true;
-        int wait_tries = 0;
-        while (!s_snap_ready && wait_tries < 40) {
-            vTaskDelay(pdMS_TO_TICKS(15));
-            wait_tries++;
+        if (s_cam_fb_mutex && xSemaphoreTake(s_cam_fb_mutex, pdMS_TO_TICKS(150)) != pdTRUE) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
         }
-        if (!s_snap_ready || (!s_snap_is_gray && s_snap_jpg_len < 128)) {
-            s_snap_requested = false;
-            vTaskDelay(pdMS_TO_TICKS(100));
+        camera_fb_t *fb = esp_camera_fb_get();
+        if (!fb) {
+            if (s_cam_fb_mutex) xSemaphoreGive(s_cam_fb_mutex);
+            vTaskDelay(pdMS_TO_TICKS(10));
             continue;
         }
 
+        /* 2 chế độ luân phiên hoàn toàn ở 320x240 (không khựng 480x360):
+         *  - pass_mode == 0: SRAM tile adaptive threshold (chống chói màn hình ĐT & nền tối) + AE
+         *  - pass_mode == 1: ảnh xám gốc (đảo âm bản mỗi 10 chu kỳ) */
+        uint32_t cyc = scan_cycle++;
+        uint32_t pass_mode = cyc & 1U;
+        bool invert_pass = (pass_mode == 1U) && ((cyc % 10U) == 5U);
+
         int src_w = 0, src_h = 0;
-        bool use_direct_gray = s_snap_is_gray;
+        bool use_direct_gray = (fb->format == PIXFORMAT_GRAYSCALE);
+        struct quirc *active_ctx = NULL;
+        uint8_t *gray = NULL;
+        int qw = 0, qh = 0;
 
         if (use_direct_gray) {
-            src_w = (int)s_snap_gray_w;
-            src_h = (int)s_snap_gray_h;
-            if (src_w <= 0 || src_h <= 0 || (size_t)src_w * (size_t)src_h > SNAP_GRAY_MAX_BYTES) {
-                vTaskDelay(pdMS_TO_TICKS(100));
-                continue;
-            }
-            if (!logged_gray_direct) {
-                logged_gray_direct = true;
-                ESP_LOGI(TAG, "Standalone QR active: direct lossless GRAYSCALE %dx%d -> quirc!", src_w, src_h);
-            }
-        } else {
-            esp_jpeg_image_cfg_t jcfg = {
-                .indata = s_snap_jpg_buf,
-                .indata_size = (uint32_t)s_snap_jpg_len,
-                .outbuf = rgb_buf,
-                .outbuf_size = (uint32_t)rgb_cap,
-                .out_format = JPEG_IMAGE_FORMAT_RGB888,
-                .out_scale = JPEG_IMAGE_SCALE_0,
-                .flags = { .swap_color_bytes = 0 },
-            };
-            esp_jpeg_image_output_t jout = {0};
-            if (esp_jpeg_decode(&jcfg, &jout) != ESP_OK || jout.width == 0 || jout.height == 0) {
-                vTaskDelay(pdMS_TO_TICKS(180));
-                continue;
-            }
-            src_w = (int)jout.width;
-            src_h = (int)jout.height;
-        }
-
-        if (src_w != cur_w || src_h != cur_h) {
-            if (quirc_resize(qr_ctx, src_w, src_h) == 0) {
-                cur_w = src_w;
-                cur_h = src_h;
-            } else {
-                vTaskDelay(pdMS_TO_TICKS(250));
-                continue;
-            }
-        }
-
-        int qw = 0, qh = 0;
-        uint8_t *gray = quirc_begin(qr_ctx, &qw, &qh);
-        if (gray) {
-            bool invert_pass = ((scan_cycle++ & 1) != 0);
-            size_t total_px = (size_t)src_w * (size_t)src_h;
-            if (use_direct_gray) {
-                if (!invert_pass) {
-                    memcpy(gray, s_snap_gray_buf, total_px);
-                } else {
-                    for (size_t i = 0; i < total_px; i++) {
-                        gray[i] = (uint8_t)(255U - s_snap_gray_buf[i]);
+            src_w = (int)fb->width;
+            src_h = (int)fb->height;
+            size_t expected_len = (size_t)src_w * (size_t)src_h;
+            if (src_w > 0 && src_h > 0 && fb->len >= expected_len) {
+                if (!logged_gray_direct) {
+                    logged_gray_direct = true;
+                    ESP_LOGI(TAG, "Standalone QR zero-copy GRAYSCALE %dx%d directly from DMA fb!", src_w, src_h);
+                }
+                {
+                    bool gray_downsample_2x = (src_w >= 640 && src_h >= 480);
+                    int target_w = gray_downsample_2x ? (src_w / 2) : src_w;
+                    int target_h = gray_downsample_2x ? (src_h / 2) : src_h;
+                    if (target_w != fast_w || target_h != fast_h) {
+                        if (quirc_resize(qr_ctx_fast, target_w, target_h) == 0) {
+                            fast_w = target_w;
+                            fast_h = target_h;
+                        }
+                    }
+                    if (target_w == fast_w && target_h == fast_h) {
+                        active_ctx = qr_ctx_fast;
+                        gray = quirc_begin(active_ctx, &qw, &qh);
+                        if (gray) {
+                            if (gray_downsample_2x) {
+                                for (int y = 0; y < target_h; y++) {
+                                    const uint8_t *r0 = fb->buf + (size_t)(y * 2) * (size_t)src_w;
+                                    const uint8_t *r1 = r0 + (size_t)src_w;
+                                    uint8_t *dst_row = gray + (size_t)y * (size_t)target_w;
+                                    for (int x = 0; x < target_w; x++) {
+                                        uint8_t lum = (uint8_t)((r0[0] + r0[1] + r1[0] + r1[1]) >> 2);
+                                        dst_row[x] = invert_pass ? (uint8_t)(255U - lum) : lum;
+                                        r0 += 2;
+                                        r1 += 2;
+                                    }
+                                }
+                            } else {
+                                size_t total_px = (size_t)src_w * (size_t)src_h;
+                                if (!invert_pass) {
+                                    memcpy(gray, fb->buf, total_px);
+                                } else {
+                                    for (size_t i = 0; i < total_px; i++) {
+                                        gray[i] = (uint8_t)(255U - fb->buf[i]);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
-            } else {
-                const uint8_t *rgb = rgb_buf;
-                for (size_t i = 0; i < total_px; i++) {
-                    uint8_t lum = (uint8_t)((77U * rgb[0] + 150U * rgb[1] + 29U * rgb[2]) >> 8);
-                    gray[i] = invert_pass ? (uint8_t)(255U - lum) : lum;
-                    rgb += 3;
+            }
+            /* Đẩy ảnh preview sang :81/stream tối đa ~6-7 FPS chỉ khi bật Stream và có trình duyệt đang xem */
+            TickType_t now_web = xTaskGetTickCount();
+            if (s_web_stream_enabled && s_web_stream_clients > 0 && !s_web_jpg_ready &&
+                (now_web - last_web_jpg_tick) >= pdMS_TO_TICKS(150)) {
+                last_web_jpg_tick = now_web;
+                if (!s_web_jpg_mutex) s_web_jpg_mutex = xSemaphoreCreateMutex();
+                if (!s_web_jpg_buf) s_web_jpg_buf = (uint8_t *)heap_caps_malloc(SNAP_JPG_MAX_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                if (s_web_jpg_buf && s_web_jpg_mutex) {
+                    uint8_t *wjpg = NULL;
+                    size_t wlen = 0;
+                    if (frame2jpg(fb, 60, &wjpg, &wlen) && wjpg && wlen >= 4 && wlen <= SNAP_JPG_MAX_BYTES) {
+                        if (xSemaphoreTake(s_web_jpg_mutex, 0) == pdTRUE) {
+                            memcpy(s_web_jpg_buf, wjpg, wlen);
+                            s_web_jpg_len = wlen;
+                            s_web_jpg_ready = true;
+                            xSemaphoreGive(s_web_jpg_mutex);
+                        }
+                    }
+                    if (wjpg) free(wjpg);
                 }
             }
-            vTaskDelay(pdMS_TO_TICKS(5));
-            quirc_end(qr_ctx);
+            /* Giữ fb thêm ~35ms nếu cần zoom 1:1 ROI quanh khung vàng ngay trên cùng frame, trả ngay sau quirc */
+        } else if (fb->format == PIXFORMAT_JPEG && fb->len >= 128) {
+            if (!rgb_buf) rgb_buf = (uint8_t *)heap_caps_malloc(rgb_cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (!jpeg_work_buf) jpeg_work_buf = (uint8_t *)heap_caps_malloc(jpeg_work_size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+            esp_jpeg_image_output_t jout = {0};
+            bool dec_ok = false;
+            if (rgb_buf && jpeg_work_buf) {
+                esp_jpeg_image_cfg_t jcfg = {
+                    .indata = fb->buf,
+                    .indata_size = (uint32_t)fb->len,
+                    .outbuf = rgb_buf,
+                    .outbuf_size = (uint32_t)rgb_cap,
+                    .out_format = JPEG_IMAGE_FORMAT_RGB888,
+                    .out_scale = JPEG_IMAGE_SCALE_1_2,
+                    .flags = { .swap_color_bytes = 0 },
+                    .advanced = {
+                        .working_buffer = jpeg_work_buf,
+                        .working_buffer_size = jpeg_work_size,
+                    },
+                };
+                dec_ok = (esp_jpeg_decode(&jcfg, &jout) == ESP_OK && jout.width > 0 && jout.height > 0);
+            }
+            TickType_t now_web = xTaskGetTickCount();
+            if (s_web_stream_enabled && s_web_stream_clients > 0 && !s_web_jpg_ready &&
+                fb->len <= SNAP_JPG_MAX_BYTES && (now_web - last_web_jpg_tick) >= pdMS_TO_TICKS(150)) {
+                last_web_jpg_tick = now_web;
+                if (!s_web_jpg_mutex) s_web_jpg_mutex = xSemaphoreCreateMutex();
+                if (!s_web_jpg_buf) s_web_jpg_buf = (uint8_t *)heap_caps_malloc(SNAP_JPG_MAX_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                if (s_web_jpg_buf && s_web_jpg_mutex && xSemaphoreTake(s_web_jpg_mutex, 0) == pdTRUE) {
+                    memcpy(s_web_jpg_buf, fb->buf, fb->len);
+                    s_web_jpg_len = fb->len;
+                    s_web_jpg_ready = true;
+                    xSemaphoreGive(s_web_jpg_mutex);
+                }
+            }
+            esp_camera_fb_return(fb);
+            if (s_cam_fb_mutex) xSemaphoreGive(s_cam_fb_mutex);
 
-            int count = quirc_count(qr_ctx);
+            if (dec_ok) {
+                src_w = (int)jout.width;
+                src_h = (int)jout.height;
+                {
+                    if (src_w != fast_w || src_h != fast_h) {
+                        if (quirc_resize(qr_ctx_fast, src_w, src_h) == 0) {
+                            fast_w = src_w;
+                            fast_h = src_h;
+                        }
+                    }
+                    if (src_w == fast_w && src_h == fast_h) {
+                        active_ctx = qr_ctx_fast;
+                        gray = quirc_begin(active_ctx, &qw, &qh);
+                        if (gray) {
+                            size_t total_px = (size_t)src_w * (size_t)src_h;
+                            const uint8_t *rgb = rgb_buf;
+                            for (size_t i = 0; i < total_px; i++) {
+                                uint8_t lum = (uint8_t)((rgb[0] + ((uint16_t)rgb[1] << 1) + rgb[2]) >> 2);
+                                gray[i] = invert_pass ? (uint8_t)(255U - lum) : lum;
+                                rgb += 3;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            esp_camera_fb_return(fb);
+            if (s_cam_fb_mutex) xSemaphoreGive(s_cam_fb_mutex);
+        }
+
+        if (gray && active_ctx) {
+            int64_t t_dec_start = esp_timer_get_time();
+            if (!invert_pass && (cyc % 2U) == 0U) {
+                qr_auto_adjust_exposure(gray, qw, qh, &cur_ae_level);
+            }
+            if (pass_mode == 0U) {
+                qr_apply_sram_tile_threshold(gray, qw, qh, 8, 7);
+            }
+            quirc_end(active_ctx);
+            int dec_ms = (int)((esp_timer_get_time() - t_dec_start) / 1000LL);
+
+            int count = quirc_count(active_ctx);
             char detected_code[128] = "";
+            bool has_box = false;
+            qr_box_state_t next_box = {0};
             for (int c_idx = 0; c_idx < count; c_idx++) {
-                quirc_extract(qr_ctx, c_idx, qr_code);
+                quirc_extract(active_ctx, c_idx, qr_code);
+                if (!has_box && qw > 0 && qh > 0) {
+                    has_box = true;
+                    next_box.valid = true;
+                    next_box.decoded = false;
+                    next_box.tick = xTaskGetTickCount();
+                    for (int k = 0; k < 4; k++) {
+                        int nx = (qr_code->corners[k].x * 1000) / qw;
+                        int ny = (qr_code->corners[k].y * 1000) / qh;
+                        if (nx < 0) nx = 0; else if (nx > 1000) nx = 1000;
+                        if (ny < 0) ny = 0; else if (ny > 1000) ny = 1000;
+                        next_box.pts[k * 2] = nx;
+                        next_box.pts[k * 2 + 1] = ny;
+                    }
+                }
                 quirc_decode_error_t qerr = quirc_decode(qr_code, qr_data);
                 if (qerr != QUIRC_SUCCESS) {
                     quirc_flip(qr_code);
                     qerr = quirc_decode(qr_code, qr_data);
                 }
                 if (qerr == QUIRC_SUCCESS && qr_data->payload_len > 0) {
+                    if (qw > 0 && qh > 0) {
+                        next_box.valid = true;
+                        next_box.decoded = true;
+                        next_box.tick = xTaskGetTickCount();
+                        for (int k = 0; k < 4; k++) {
+                            int nx = (qr_code->corners[k].x * 1000) / qw;
+                            int ny = (qr_code->corners[k].y * 1000) / qh;
+                            if (nx < 0) nx = 0; else if (nx > 1000) nx = 1000;
+                            if (ny < 0) ny = 0; else if (ny > 1000) ny = 1000;
+                            next_box.pts[k * 2] = nx;
+                            next_box.pts[k * 2 + 1] = ny;
+                        }
+                    }
                     int plen = qr_data->payload_len;
                     if (plen >= QUIRC_MAX_PAYLOAD) plen = QUIRC_MAX_PAYLOAD - 1;
                     qr_data->payload[plen] = '\0';
@@ -3620,6 +3942,83 @@ static void standalone_qr_task(void *pvParameters)
                     if (detected_code[0] != '\0') break;
                 }
             }
+
+            /* Stage 2: Thấy khung vàng (has_box) nhưng giải mã bit trượt -> cắt ngay 320x240 1:1 sắc nét quanh tâm QR từ fb 640x480! */
+            if (use_direct_gray && has_box && detected_code[0] == '\0' && src_w >= 640 && src_h >= 480) {
+                int min_x = 1000, max_x = 0, min_y = 1000, max_y = 0;
+                for (int k = 0; k < 4; k++) {
+                    int px = next_box.pts[k * 2];
+                    int py = next_box.pts[k * 2 + 1];
+                    if (px < min_x) min_x = px;
+                    if (px > max_x) max_x = px;
+                    if (py < min_y) min_y = py;
+                    if (py > max_y) max_y = py;
+                }
+                int box_w640 = ((max_x - min_x) * src_w) / 1000;
+                int box_h640 = ((max_y - min_y) * src_h) / 1000;
+                if (box_w640 <= 300 && box_h640 <= 220) {
+                    int cx = (((min_x + max_x) / 2) * src_w) / 1000;
+                    int cy = (((min_y + max_y) / 2) * src_h) / 1000;
+                    int x0 = cx - 160;
+                    int y0 = cy - 120;
+                    if (x0 < 0) x0 = 0;
+                    if (x0 > src_w - 320) x0 = src_w - 320;
+                    if (y0 < 0) y0 = 0;
+                    if (y0 > src_h - 240) y0 = src_h - 240;
+
+                    uint8_t *roi_gray = quirc_begin(active_ctx, &qw, &qh);
+                    if (roi_gray && qw == 320 && qh == 240) {
+                        for (int y = 0; y < 240; y++) {
+                            memcpy(roi_gray + (size_t)y * 320U, fb->buf + (size_t)(y0 + y) * (size_t)src_w + x0, 320U);
+                        }
+                        if (pass_mode != 0U) {
+                            qr_apply_sram_tile_threshold(roi_gray, 320, 240, 8, 7);
+                        }
+                        quirc_end(active_ctx);
+                        int rcount = quirc_count(active_ctx);
+                        for (int c_idx = 0; c_idx < rcount; c_idx++) {
+                            quirc_extract(active_ctx, c_idx, qr_code);
+                            quirc_decode_error_t qerr = quirc_decode(qr_code, qr_data);
+                            if (qerr != QUIRC_SUCCESS) {
+                                quirc_flip(qr_code);
+                                qerr = quirc_decode(qr_code, qr_data);
+                            }
+                            if (qerr == QUIRC_SUCCESS && qr_data->payload_len > 0) {
+                                next_box.valid = true;
+                                next_box.decoded = true;
+                                next_box.tick = xTaskGetTickCount();
+                                for (int k = 0; k < 4; k++) {
+                                    int nx = ((x0 + qr_code->corners[k].x) * 1000) / src_w;
+                                    int ny = ((y0 + qr_code->corners[k].y) * 1000) / src_h;
+                                    if (nx < 0) nx = 0; else if (nx > 1000) nx = 1000;
+                                    if (ny < 0) ny = 0; else if (ny > 1000) ny = 1000;
+                                    next_box.pts[k * 2] = nx;
+                                    next_box.pts[k * 2 + 1] = ny;
+                                }
+                                int plen = qr_data->payload_len;
+                                if (plen >= QUIRC_MAX_PAYLOAD) plen = QUIRC_MAX_PAYLOAD - 1;
+                                qr_data->payload[plen] = '\0';
+                                extract_ticket_code_c((const char *)qr_data->payload, detected_code, sizeof(detected_code));
+                                if (detected_code[0] != '\0') break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (use_direct_gray) {
+                esp_camera_fb_return(fb);
+                if (s_cam_fb_mutex) xSemaphoreGive(s_cam_fb_mutex);
+            }
+
+            dec_ms = (int)((esp_timer_get_time() - t_dec_start) / 1000LL);
+            if (g_scan_state_mutex) xSemaphoreTake(g_scan_state_mutex, portMAX_DELAY);
+            if (has_box) {
+                s_qr_box = next_box;
+            } else if (s_qr_box.valid && (xTaskGetTickCount() - s_qr_box.tick) > pdMS_TO_TICKS(500)) {
+                s_qr_box.valid = false;
+            }
+            if (g_scan_state_mutex) xSemaphoreGive(g_scan_state_mutex);
 
             if (detected_code[0] != '\0') {
                 TickType_t now_t = xTaskGetTickCount();
@@ -3642,8 +4041,9 @@ static void standalone_qr_task(void *pvParameters)
                         led_trigger_red_error();
                         last_code_cooldown_ms = 4000;
                     } else {
-                        ESP_LOGI(TAG, "[STANDALONE QR] Detected '%s' (iot=%d, auto_confirm=%d)",
-                                 detected_code, is_iot_device_paired_active() ? 1 : 0, g_auto_confirm ? 1 : 0);
+                        ESP_LOGI(TAG, "[STANDALONE QR] Detected '%s' in %d ms (mode=%u, %dx%d, iot=%d, auto=%d)",
+                                 detected_code, dec_ms, (unsigned)pass_mode, qw, qh,
+                                 is_iot_device_paired_active() ? 1 : 0, g_auto_confirm ? 1 : 0);
                         oled_show_ticket_status(OLED_TICKET_CHECKING, clean_code, NULL);
                         char *v_resp = (char *)malloc(4096);
                         if (v_resp) {
@@ -3661,15 +4061,18 @@ static void standalone_qr_task(void *pvParameters)
                                 safe_uart_write_string(uart_line);
                                 free(uart_line);
                             }
-                            last_code_cooldown_ms = net_err ? 2500 : 8000;
+                            last_code_cooldown_ms = (net_err || http_code != 200) ? 3000 : 6000;
                             free(v_resp);
                         }
                     }
                 }
             }
+        } else if (use_direct_gray) {
+            esp_camera_fb_return(fb);
+            if (s_cam_fb_mutex) xSemaphoreGive(s_cam_fb_mutex);
         }
 
-        vTaskDelay(pdMS_TO_TICKS(120));
+        vTaskDelay(pdMS_TO_TICKS(2));
     }
 }
 
@@ -4552,6 +4955,11 @@ static void uart_cmd_task(void *pvParameters)
                         } else if (strcmp(s_cmd_str, "TEST:ALL") == 0 || strcmp(s_cmd_str, "TEST:SYSTEM") == 0) {
                             trigger_hardware_selftest();
                             safe_uart_write_string("TESTRESP:ALL_STARTED\n");
+                        } else if (strncmp(s_cmd_str, "TEST:OLED", 9) == 0) {
+                            int passed = 5, total = 5;
+                            sscanf(s_cmd_str, "TEST:OLED:%d:%d", &passed, &total);
+                            trigger_oled_test_result(passed, total);
+                            safe_uart_write_string("TESTRESP:OLED=OK\n");
                         } else if (sscanf(s_cmd_str, "PCHB:%d", &val) == 1) {
                             /* Heartbeat from PC host updates g_pc_usb_last_tick above */
                         } else if (sscanf(s_cmd_str, "AE:%d", &val) == 1 && s != NULL) {
@@ -4770,14 +5178,16 @@ void app_main(void)
     /* Khóa tất cả ESP_LOGI/W/E qua g_uart_mutex để log hệ thống không bao giờ xen ngang làm đứt JSON hoặc frame camera */
     esp_log_set_vprintf(safe_uart_log_vprintf);
 
+    s_cam_fb_mutex = xSemaphoreCreateMutex();
+
     /* 6. Khởi chạy Task Streaming Video trên Core 1 (12KB stack cho SW-JPEG recovery khi cần) */
     xTaskCreatePinnedToCore(camera_stream_task, "cam_stream", 12288, NULL, 5, NULL, 1);
 
     /* 7. Khởi chạy Task Nhận Lệnh & Telemetry trên Core 0 */
     xTaskCreatePinnedToCore(uart_cmd_task, "uart_cmd", 14336, NULL, 4, NULL, 0);
 
-    /* 8. Khởi chạy Task Quét QR Độc Lập khi rút khỏi PC (Core 0, mức ưu tiên 1 nhường CPU cho camera) */
-    xTaskCreatePinnedToCore(standalone_qr_task, "qr_standalone", 14336, NULL, 1, NULL, 0);
+    /* 8. Khởi chạy Task Quét QR Độc Lập khi rút khỏi PC trên Core 1 (ưu tiên 3, tách hẳn Wi-Fi/TCP Core 0) */
+    xTaskCreatePinnedToCore(standalone_qr_task, "qr_standalone", 14336, NULL, 3, NULL, 1);
 
     /* 9. Khởi chạy Task Đăng ký IoT, Ghép nối & Heartbeat trên Core 0 */
     xTaskCreatePinnedToCore(iot_device_task, "iot_device", 12288, NULL, 3, NULL, 0);
