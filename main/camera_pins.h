@@ -54,8 +54,8 @@
 #define OLED_I2C_SDA_PIN  21  /* OLED I2C SDA (GPIO 21) */
 #define OLED_I2C_SCL_PIN  47  /* OLED I2C SCL (GPIO 47) */
 
-/* Servo Barrier Gate (SG90 / MG90S) PWM pin */
-#define SERVO_PIN         14  /* Servo PWM Signal output (GPIO 14) */
+/* Servo Barrier Gate (360-deg Continuous Rotation Servo, ~85° Open / 0° Close) PWM pin */
+#define SERVO_PIN         39  /* Servo PWM Signal output (GPIO 39) */
 
 /* Indicator Status LEDs (Green = Ticket OK, Red = Ticket Error / Used) */
 #define LED_GREEN_PIN     41  /* Green LED Signal (GPIO 41 - ON for 60s when ticket OK) */
