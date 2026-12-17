@@ -3,7 +3,7 @@ title Flash EventHub QR Check-in Firmware
 cd /d "%~dp0"
 
 echo ========================================================
-echo   Flash EventHub Firmware to ESP32-S3 (COM6)
+echo   Flash EventHub Firmware to ESP32-S3 (COM6) 
 echo ========================================================
 echo.
 

@@ -1352,6 +1352,9 @@
                   <div id="stream-placeholder-sub" style="font-size: 11.5px; color: var(--text-muted); max-width: 280px;">Đảm bảo bo mạch ESP32-S3 đã cắm cáp USB và dịch vụ stream đang chạy.</div>
                 </div>
                 <img id="stream-img" src="/stream" alt="USB Video Stream" crossorigin="anonymous">
+                <svg id="pc-qr-overlay" viewBox="0 0 1000 1000" preserveAspectRatio="none" style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:3;">
+                  <polygon id="pc-qr-poly" fill="none" stroke="none" stroke-width="5" stroke-linejoin="round"/>
+                </svg>
                 <canvas id="scan-canvas"></canvas>
                 <div class="viewfinder" id="viewfinder-box">
                   <div class="scan-laser" id="laser"></div>
@@ -1850,12 +1853,6 @@
                 </div>
               </div>
 
-              <div style="margin-bottom: 8px; display: flex; align-items: center; gap: 6px;">
-                <select id="esp-wifi-select" class="form-input" style="font-size: 11.5px; padding: 6px 8px;" onchange="onSelectWifi(this.value)">
-                  <option value="">-- Chọn từ danh sách Wi-Fi --</option>
-                </select>
-              </div>
-
               <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 8px;">
                 <div>
                   <label style="font-size: 11px; color: var(--text-muted); display: block; margin-bottom: 3px;">Tên Wi-Fi (SSID)</label>
@@ -1874,6 +1871,11 @@
                 Lưu &amp; Kết nối Wi-Fi cho ESP32
               </button>
               <div id="esp-wifi-msg" style="margin-top: 8px; padding: 8px 10px; border-radius: var(--radius-sm); font-size: 11.5px; line-height: 1.45; display: none;"></div>
+
+              <div style="margin-top: 12px; border-top: 1px solid var(--card-border); padding-top: 10px;">
+                <div style="font-size: 11px; font-weight: 600; color: var(--text-muted); margin-bottom: 6px;">Mạng Wi-Fi đã lưu</div>
+                <div id="esp-saved-wifi-list" style="display: flex; flex-direction: column; gap: 6px; max-height: 140px; overflow-y: auto;"></div>
+              </div>
             </div>
           </details>
 
@@ -1926,7 +1928,7 @@
               <div class="hw-row">
                 <div class="hw-row-label">
                   <span class="hw-dot" style="background: #38bdf8;"></span>
-                  <span>Servo (GPIO 14)</span>
+                  <span>Servo (GPIO 39)</span>
                 </div>
                 <div class="hw-actions">
                   <button class="btn btn-primary hw-btn" onclick="triggerManualServo()">Mở cổng</button>
@@ -1972,7 +1974,7 @@
                 <span class="selftest-status" id="selftest-buzzer">Chưa kiểm tra</span>
               </div>
               <div class="selftest-row">
-                <span>Servo (GPIO 14)</span>
+                <span>Servo (GPIO 39)</span>
                 <span class="selftest-status" id="selftest-servo">Chưa kiểm tra</span>
               </div>
               <div class="selftest-row">
@@ -2470,7 +2472,7 @@
         },
         {
           id: 'selftest-servo',
-          label: 'Servo (GPIO 14)',
+          label: 'Servo (GPIO 39)',
           run: async () => {
             const open = await postJson('/api/test/servo', { angle: 90 });
             if (!open.success) return false;
@@ -2647,6 +2649,10 @@
       const img = document.getElementById('stream-img');
       if (img) {
         img.style.transform = `scale(${scaleX}, ${scaleY})`;
+      }
+      const ov = document.getElementById('pc-qr-overlay');
+      if (ov) {
+        ov.style.transform = `scale(${scaleX}, ${scaleY})`;
       }
       localStorage.setItem('cam_flip_v_v2', flipV ? '1' : '0');
       localStorage.setItem('cam_flip_h_v2', flipH ? '1' : '0');
@@ -2825,13 +2831,98 @@
             const codes = await nativeBarcodeDetector.detect(canvasEl);
             if (Array.isArray(codes) && codes.length > 0 && codes[0].rawValue) {
               const val = String(codes[0].rawValue).trim();
-              if (val) return { getText: () => val };
+              if (val) {
+                return {
+                  getText: () => val,
+                  cornerPoints: codes[0].cornerPoints || null,
+                  boundingBox: codes[0].boundingBox || null,
+                  srcWidth: canvasEl.width,
+                  srcHeight: canvasEl.height
+                };
+              }
             }
           } catch (nativeErr) {
             nativeBarcodeDetector = null;
           }
         }
-        return useZxingFallback ? decodeCanvasElement(canvasEl) : null;
+        const zRes = useZxingFallback ? decodeCanvasElement(canvasEl) : null;
+        if (zRes) {
+          zRes.srcWidth = canvasEl.width;
+          zRes.srcHeight = canvasEl.height;
+        }
+        return zRes;
+      }
+
+      let pcBoxTarget = null;
+      let pcBoxCur = [0, 0, 0, 0, 0, 0, 0, 0];
+      let pcBoxVis = false;
+      let lastPcBoxAt = 0;
+
+      function extractNormalizedQrPts(res, ox, oy, fullW, fullH) {
+        if (!res || fullW <= 0 || fullH <= 0) return null;
+        const clamp = (v) => Math.max(0, Math.min(1000, v));
+        if (Array.isArray(res.cornerPoints) && res.cornerPoints.length >= 4) {
+          const pts = [];
+          for (let i = 0; i < 4; i++) {
+            pts.push(clamp(((ox + res.cornerPoints[i].x) * 1000) / fullW));
+            pts.push(clamp(((oy + res.cornerPoints[i].y) * 1000) / fullH));
+          }
+          return pts;
+        }
+        if (res.boundingBox && res.boundingBox.width > 0 && res.boundingBox.height > 0) {
+          const b = res.boundingBox;
+          const x1 = clamp(((ox + b.x) * 1000) / fullW);
+          const y1 = clamp(((oy + b.y) * 1000) / fullH);
+          const x2 = clamp(((ox + b.x + b.width) * 1000) / fullW);
+          const y2 = clamp(((oy + b.y + b.height) * 1000) / fullH);
+          return [x1, y1, x2, y1, x2, y2, x1, y2];
+        }
+        if (Array.isArray(res.resultPoints) && res.resultPoints.length >= 2) {
+          let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+          for (const rp of res.resultPoints) {
+            const px = (rp.x !== undefined) ? rp.x : (typeof rp.getX === 'function' ? rp.getX() : null);
+            const py = (rp.y !== undefined) ? rp.y : (typeof rp.getY === 'function' ? rp.getY() : null);
+            if (px !== null && py !== null) {
+              if (px < minX) minX = px;
+              if (px > maxX) maxX = px;
+              if (py < minY) minY = py;
+              if (py > maxY) maxY = py;
+            }
+          }
+          if (isFinite(minX) && maxX > minX && maxY > minY) {
+            const padX = (maxX - minX) * 0.16;
+            const padY = (maxY - minY) * 0.16;
+            const x1 = clamp(((ox + minX - padX) * 1000) / fullW);
+            const y1 = clamp(((oy + minY - padY) * 1000) / fullH);
+            const x2 = clamp(((ox + maxX + padX) * 1000) / fullW);
+            const y2 = clamp(((oy + maxY + padY) * 1000) / fullH);
+            return [x1, y1, x2, y1, x2, y2, x1, y2];
+          }
+        }
+        return null;
+      }
+
+      function updatePcQrOverlayAnim() {
+        const poly = document.getElementById('pc-qr-poly');
+        if (!poly) return;
+        if (activePage === 'checkin' && pcBoxVis && pcBoxTarget && (Date.now() - lastPcBoxAt <= 450)) {
+          for (let i = 0; i < 8; i++) {
+            pcBoxCur[i] += (pcBoxTarget[i] - pcBoxCur[i]) * 0.38;
+          }
+          poly.setAttribute('points',
+            `${pcBoxCur[0].toFixed(1)},${pcBoxCur[1].toFixed(1)} ` +
+            `${pcBoxCur[2].toFixed(1)},${pcBoxCur[3].toFixed(1)} ` +
+            `${pcBoxCur[4].toFixed(1)},${pcBoxCur[5].toFixed(1)} ` +
+            `${pcBoxCur[6].toFixed(1)},${pcBoxCur[7].toFixed(1)}`
+          );
+          poly.setAttribute('stroke', '#10b981');
+          poly.setAttribute('fill', 'rgba(16,185,129,0.14)');
+        } else {
+          pcBoxVis = false;
+          poly.setAttribute('points', '');
+          poly.setAttribute('stroke', 'none');
+          poly.setAttribute('fill', 'none');
+        }
       }
 
       async function scanFrame(timestamp) {
@@ -2840,8 +2931,9 @@
             lastStreamFrameTime = Date.now();
             setStreamPlaceholderState(true);
           }
+          updatePcQrOverlayAnim();
 
-          // Chu kỳ quét nhanh ~70ms (~14 FPS) ưu tiên BarcodeDetector gốc -> phản hồi gần như tức thì
+          // Chu kỳ quét nhanh ~70ms (~14 FPS) ưu tiên BarcodeDetector gốc -> tự bắt vị trí QR toàn khung
           if (
             activePage === 'checkin' &&
             document.getElementById('auto-scan')?.checked &&
@@ -2865,25 +2957,32 @@
             scanCtx.drawImage(img, 0, 0, nw, nh);
 
             let result = null;
-            let cx = 0, cy = 0, cw = 0, ch = 0;
+            let resOx = 0, resOy = 0;
 
-            // 1. Quét vùng tâm Viewfinder 80% trước (nhanh nhất)
-            if (nw >= 100 && nh >= 100) {
-              cw = Math.floor(nw * 0.80);
-              ch = Math.floor(nh * 0.80);
-              cx = Math.floor((nw - cw) / 2);
-              cy = Math.floor((nh - ch) / 2);
+            if (nativeBarcodeDetector) {
+              // BarcodeDetector gốc quét toàn khung 100% chỉ trong ~3ms -> bắt QR ở mọi góc
+              result = await detectWithNativeOrZxing(scanCanvas, scanCycleIndex % 4 === 0);
+            }
+
+            if (!result && nw >= 100 && nh >= 100) {
+              const cw = Math.floor(nw * 0.80);
+              const ch = Math.floor(nh * 0.80);
+              const cx = Math.floor((nw - cw) / 2);
+              const cy = Math.floor((nh - ch) / 2);
               if (cropCanvas.width !== cw || cropCanvas.height !== ch) {
                 cropCanvas.width = cw;
                 cropCanvas.height = ch;
               }
               cropCtx.drawImage(scanCanvas, cx, cy, cw, ch, 0, 0, cw, ch);
               result = await detectWithNativeOrZxing(cropCanvas, true);
+              if (result) {
+                resOx = cx;
+                resOy = cy;
+              }
             }
 
-            // 2. Nếu ở tâm chưa thấy, quét toàn khung hình (mỗi 2 chu kỳ)
-            if (!result && (scanCycleIndex % 2 === 0)) {
-              result = await detectWithNativeOrZxing(scanCanvas, !nativeBarcodeDetector || (scanCycleIndex % 4 === 0));
+            if (!result && !nativeBarcodeDetector && (scanCycleIndex % 2 === 0)) {
+              result = await detectWithNativeOrZxing(scanCanvas, true);
             }
 
             if (result && result.getText) {
@@ -2891,6 +2990,14 @@
               if (text && text.length > 0) {
                 const now = Date.now();
                 lastDetectTimestamp = now;
+
+                const pts = extractNormalizedQrPts(result, resOx, resOy, nw, nh);
+                if (pts) {
+                  if (!pcBoxVis) pcBoxCur = pts.slice();
+                  pcBoxTarget = pts;
+                  pcBoxVis = true;
+                  lastPcBoxAt = now;
+                }
 
                 const vf = document.getElementById('viewfinder-box');
                 if (vf) vf.className = 'viewfinder active-detected';
@@ -4945,10 +5052,76 @@
       } catch (e) {}
     }
 
+    function renderSavedWifiList() {
+      const el = document.getElementById('esp-saved-wifi-list');
+      if (!el) return;
+      const saved = collectSavedWifiProfiles();
+      const activeSsid = (latestEspData && latestEspData.wifi_connected && latestEspData.ssid) ? latestEspData.ssid : '';
+      const ssids = [];
+      const seen = new Set();
+      if (activeSsid) {
+        ssids.push(activeSsid);
+        seen.add(activeSsid);
+      }
+      for (const p of saved) {
+        if (p.ssid && !seen.has(p.ssid)) {
+          ssids.push(p.ssid);
+          seen.add(p.ssid);
+        }
+      }
+      if (!ssids.length) {
+        el.innerHTML = `<div style="font-size: 11.5px; color: var(--text-muted); padding: 6px 8px; background: var(--bg-input); border-radius: 6px;">Chưa có mạng Wi-Fi nào được lưu.</div>`;
+        return;
+      }
+      el.innerHTML = ssids.map(ssid => {
+        const isActive = (ssid === activeSsid);
+        const safeEnc = encodeURIComponent(ssid).replace(/'/g, '%27');
+        const badge = isActive
+          ? `<span style="font-size: 10px; color: #34d399; background: rgba(16,185,129,0.16); padding: 1px 6px; border-radius: 4px; margin-left: 6px;">Đang kết nối</span>`
+          : '';
+        return `
+          <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 6px 10px; background: var(--bg-input); border: 1px solid var(--card-border); border-radius: 6px;">
+            <span style="font-size: 12px; color: #f8fafc; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtmlText(ssid)}${badge}</span>
+            <button type="button" class="btn btn-ghost" style="padding: 3px 9px; font-size: 11px; color: #f87171; border-color: rgba(239,68,68,0.4);" onclick="forgetSavedWifi('${safeEnc}')">Quên</button>
+          </div>
+        `;
+      }).join('');
+    }
+
+    async function forgetSavedWifi(encodedSsid) {
+      let ssid = encodedSsid;
+      try { ssid = decodeURIComponent(encodedSsid); } catch (e) {}
+      if (!ssid) return;
+      if (!confirm(`Quên mạng Wi-Fi "${ssid}"?`)) return;
+
+      try { localStorage.removeItem('wifi_pass_' + ssid); } catch (e) {}
+      lastWifiProfilesSig = '';
+
+      const ssidInput = document.getElementById('esp-input-ssid');
+      const passInput = document.getElementById('esp-input-pass');
+      if (ssidInput && ssidInput.value.trim() === ssid && passInput) {
+        passInput.value = '';
+      }
+
+      try {
+        const res = await fetch('/api/esp32/wifi-forget', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ssid })
+        });
+        const data = await res.json();
+        showAlert(data?.message || `Đã quên mạng Wi-Fi "${ssid}"`, 'success');
+      } catch (e) {
+        showAlert(`Đã xóa "${ssid}" khỏi trình duyệt`, 'success');
+      }
+      renderSavedWifiList();
+    }
+
     function updateEsp32UI(esp, routeMode) {
       if (!esp) return;
       const isConnected = !!(esp.wifi_connected && esp.ip && esp.ip !== '0.0.0.0');
       lastEspConnected = isConnected;
+      renderSavedWifiList();
 
       if (routeMode && routeMode !== currentRouteMode && !isSwitchingRoute && (Date.now() - lastRouteSwitchAt > 2500)) {
         updateRouteUI(routeMode);
@@ -5375,7 +5548,6 @@
     // Hiển thị danh sách thẻ Wi-Fi trực quan (Bấm vào thẻ là tự điền SSID và nạp lại mật khẩu cũ)
     function renderWifiCards(networks, selectedSsid = '') {
       const container = document.getElementById('wifi-cards-container');
-      const sel = document.getElementById('esp-wifi-select');
       if (!container) return;
 
       if (!networks || networks.length === 0) {
@@ -5384,7 +5556,6 @@
             ⚠️ Chưa phát hiện mạng Wi-Fi nào. Bấm <b>[🔄 Quét Wi-Fi]</b> để dùng ăng-ten ESP32 quét lại.
           </div>
         `;
-        if (sel) sel.innerHTML = '<option value="">-- Chưa tìm thấy Wi-Fi --</option>';
         return;
       }
 
@@ -5438,15 +5609,6 @@
           </div>
         `;
       }).join('');
-
-      // Cập nhật song song dropdown select
-      if (sel) {
-        sel.innerHTML = `<option value="">-- Đã tìm thấy ${networks.length} mạng Wi-Fi (Chọn để điền) --</option>` +
-          networks.map(n => {
-            const labelBand = (n.is_24g !== false && !(n.band || '').includes('5')) ? '2.4G ✓' : '5G ⚠️';
-            return `<option value="${n.ssid}" ${selectedSsid === n.ssid ? 'selected' : ''}>${n.ssid} (${n.signal}% • ${labelBand})</option>`;
-          }).join('');
-      }
     }
 
     async function scanNearbyWifi(manual = false) {
@@ -5519,11 +5681,9 @@
 
       const ssidInput = document.getElementById('esp-input-ssid');
       const passInput = document.getElementById('esp-input-pass');
-      const sel = document.getElementById('esp-wifi-select');
       const msgEl = document.getElementById('esp-wifi-msg');
 
       if (ssidInput) ssidInput.value = ssid;
-      if (sel) sel.value = ssid;
 
       // Kiểm tra xem mạng có tương thích ESP32 (2.4GHz Personal/Open) không
       const netObj = currentScannedNetworks.find(n => n.ssid === ssid);
@@ -5614,7 +5774,10 @@
           }
           if (password) {
             localStorage.setItem('wifi_pass_' + ssid, password);
+          } else {
+            localStorage.setItem('wifi_pass_' + ssid, '');
           }
+          renderSavedWifiList();
           // Gọi cập nhật trạng thái ngay lập tức
           if (typeof pollStatus === 'function') pollStatus();
         } else {
@@ -5690,6 +5853,7 @@
         setRequestRoute(savedRoute, true);
       }
       setTimeout(() => {
+        renderSavedWifiList();
         scanNearbyWifi(false);
       }, 1000);
     });

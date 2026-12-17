@@ -42,5 +42,6 @@
     "--background-index",
     "--query-driver=**",
     "--compile-commands-dir=e:\\ESP32\\Projects\\EventHub_QR_Checkin\\build"
-  ]
+  ],
+  "python.terminal.useEnvFile": true
 }

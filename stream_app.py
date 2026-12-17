@@ -1670,6 +1670,35 @@ class CheckinHTTPHandler(BaseHTTPRequestHandler):
                     "message": "Chưa kết nối tới ESP32 để đồng bộ hồ sơ Wi-Fi."
                 })
 
+        elif clean_path == "/api/esp32/wifi-forget":
+            ssid = str(body.get("ssid", "")).replace("\r", "").replace("\n", "").strip()
+            if not ssid:
+                self.send_json_response(400, {"success": False, "message": "Thiếu tên Wi-Fi (SSID) cần quên."})
+                return
+            ok, via, acked, http_data = send_esp32_uart_or_http(
+                f"FORGETWIFI:{ssid}",
+                None,
+                "/api/wifi-forget",
+                {"ssid": ssid},
+                wait_timeout=0.4,
+            )
+            if ok:
+                self.send_json_response(200, {
+                    "success": True,
+                    "ssid": ssid,
+                    "via": via,
+                    "acked": acked,
+                    "message": f"Đã quên mạng Wi-Fi '{ssid}' trên ESP32."
+                })
+            else:
+                self.send_json_response(200, {
+                    "success": True,
+                    "ssid": ssid,
+                    "via": "local",
+                    "acked": False,
+                    "message": f"Đã xóa '{ssid}' khỏi trình duyệt (ESP32 chưa kết nối để đồng bộ)."
+                })
+
         elif clean_path == "/api/esp32/wifi-config":
             ssid = str(body.get("ssid", "")).strip()
             password = str(body.get("password", "")).strip()
