@@ -128,7 +128,7 @@ static const uint8_t END_MAGIC[4]  = {0x55, 0xAA, 0x55, 0xAA};
 #define STATUS_LED_HOLD_MS      60000                /* Thời gian sáng đèn: 60,000ms (1 phút) */
 
 /* Wi-Fi & Network Global State */
-#define MAX_WIFI_PROFILES 4
+#define MAX_WIFI_PROFILES 8
 typedef struct {
     char ssid[33];
     char pass[65];
@@ -628,6 +628,10 @@ typedef enum {
 static TaskHandle_t s_servo_task_handle = NULL;
 static QueueHandle_t s_servo_cmd_queue = NULL;
 static volatile bool s_servo_gate_is_open = false;
+static volatile bool s_led_green_is_on = false;
+static volatile bool s_led_red_is_on = false;
+static volatile bool s_gate_ir_testing = false;
+static volatile bool s_hw_state_dirty = false;
 
 static void servo_set_pulse_us(uint32_t pulse_us)
 {
@@ -713,6 +717,7 @@ static void servo_360_run_open(void)
              SERVO_360_OPEN_US, SERVO_360_OPEN_TIME_MS, SERVO_360_REV_OPEN_US);
     servo_360_drive_aligned(SERVO_360_OPEN_US, SERVO_360_OPEN_TIME_MS, SERVO_360_REV_OPEN_US);
     s_servo_gate_is_open = true;
+    s_hw_state_dirty = true;
     ESP_LOGI(TAG, "Servo 360: Gate OPEN (~85 deg) & STOPPED.");
 }
 
@@ -720,12 +725,18 @@ static void servo_360_run_close(void)
 {
     if (!s_servo_gate_is_open) {
         servo_360_stop();
+        if (s_gate_ir_testing) {
+            s_gate_ir_testing = false;
+            s_hw_state_dirty = true;
+        }
         return;
     }
     ESP_LOGI(TAG, "Servo 360: CLOSING GATE to 0 deg (%uus for %dms, rev_brake=%uus)...",
              SERVO_360_CLOSE_US, SERVO_360_CLOSE_TIME_MS, SERVO_360_REV_CLOSE_US);
     servo_360_drive_aligned(SERVO_360_CLOSE_US, SERVO_360_CLOSE_TIME_MS, SERVO_360_REV_CLOSE_US);
     s_servo_gate_is_open = false;
+    s_gate_ir_testing = false;
+    s_hw_state_dirty = true;
     ESP_LOGI(TAG, "Servo 360: Gate CLOSED (0 deg) & STOPPED.");
 }
 
@@ -830,14 +841,17 @@ static void servo_gate_task(void *pvParameters)
         }
 
         if (cmd == SERVO_CMD_STOP) {
+            s_gate_ir_testing = false;
             servo_360_stop();
             continue;
         }
         if (cmd == SERVO_CMD_CLOSE_MANUAL) {
+            s_gate_ir_testing = false;
             servo_360_run_close();
             continue;
         }
         if (cmd == SERVO_CMD_OPEN_MANUAL) {
+            s_gate_ir_testing = false;
             servo_360_run_open();
             continue;
         }
@@ -861,14 +875,20 @@ static void servo_gate_task(void *pvParameters)
             if (xQueueReceive(s_servo_cmd_queue, &next_cmd, pdMS_TO_TICKS(50)) == pdTRUE) {
                 if (next_cmd == SERVO_CMD_CLOSE_MANUAL) {
                     ESP_LOGI(TAG, "Servo Gate: Closed manually -> closing now.");
+                    s_gate_ir_testing = false;
+                    s_hw_state_dirty = true;
                     break;
                 } else if (next_cmd == SERVO_CMD_STOP) {
                     ESP_LOGI(TAG, "Servo Gate: Emergency STOP.");
+                    s_gate_ir_testing = false;
+                    s_hw_state_dirty = true;
                     servo_360_stop();
                     stay_open_manual = true;
                     break;
                 } else if (next_cmd == SERVO_CMD_OPEN_MANUAL) {
                     ESP_LOGI(TAG, "Servo Gate: Switched to manual hold open.");
+                    s_gate_ir_testing = false;
+                    s_hw_state_dirty = true;
                     stay_open_manual = true;
                     break;
                 } else if (next_cmd == SERVO_CMD_OPEN_AUTO) {
@@ -975,6 +995,8 @@ static void led_green_timer_cb(TimerHandle_t xTimer)
 {
     (void)xTimer;
     gpio_set_level(LED_GREEN_PIN, 0);
+    s_led_green_is_on = false;
+    s_hw_state_dirty = true;
     ESP_LOGI(TAG, "Status LED: Green LED turned OFF after 60s timeout");
 }
 
@@ -982,6 +1004,8 @@ static void led_red_timer_cb(TimerHandle_t xTimer)
 {
     (void)xTimer;
     gpio_set_level(LED_RED_PIN, 0);
+    s_led_red_is_on = false;
+    s_hw_state_dirty = true;
     ESP_LOGI(TAG, "Status LED: Red LED turned OFF after 60s timeout");
 }
 
@@ -991,20 +1015,29 @@ static void led_turn_off_all(void)
     if (s_led_red_timer) xTimerStop(s_led_red_timer, 0);
     gpio_set_level(LED_GREEN_PIN, 0);
     gpio_set_level(LED_RED_PIN, 0);
+    s_led_green_is_on = false;
+    s_led_red_is_on = false;
+    s_hw_state_dirty = true;
 }
 
 void led_set_green_direct(int level)
 {
     if (s_led_green_timer) xTimerStop(s_led_green_timer, 0);
-    gpio_set_level(LED_GREEN_PIN, level ? 1 : 0);
-    ESP_LOGI(TAG, "Status LED: Green direct level = %d (GPIO %d)", level ? 1 : 0, LED_GREEN_PIN);
+    bool on = (level != 0);
+    gpio_set_level(LED_GREEN_PIN, on ? 1 : 0);
+    s_led_green_is_on = on;
+    s_hw_state_dirty = true;
+    ESP_LOGI(TAG, "Status LED: Green direct level = %d (GPIO %d)", on ? 1 : 0, LED_GREEN_PIN);
 }
 
 void led_set_red_direct(int level)
 {
     if (s_led_red_timer) xTimerStop(s_led_red_timer, 0);
-    gpio_set_level(LED_RED_PIN, level ? 1 : 0);
-    ESP_LOGI(TAG, "Status LED: Red direct level = %d (GPIO %d)", level ? 1 : 0, LED_RED_PIN);
+    bool on = (level != 0);
+    gpio_set_level(LED_RED_PIN, on ? 1 : 0);
+    s_led_red_is_on = on;
+    s_hw_state_dirty = true;
+    ESP_LOGI(TAG, "Status LED: Red direct level = %d (GPIO %d)", on ? 1 : 0, LED_RED_PIN);
 }
 
 void led_trigger_green_ok(void)
@@ -1012,9 +1045,12 @@ void led_trigger_green_ok(void)
     /* Tắt đèn đỏ nếu đang sáng */
     if (s_led_red_timer) xTimerStop(s_led_red_timer, 0);
     gpio_set_level(LED_RED_PIN, 0);
+    s_led_red_is_on = false;
 
     /* Bật đèn xanh lá và kích hoạt/gia hạn bộ đếm 1 phút (60s) */
     gpio_set_level(LED_GREEN_PIN, 1);
+    s_led_green_is_on = true;
+    s_hw_state_dirty = true;
     if (s_led_green_timer) {
         xTimerReset(s_led_green_timer, 0);
     }
@@ -1026,9 +1062,12 @@ void led_trigger_red_error(void)
     /* Tắt đèn xanh nếu đang sáng */
     if (s_led_green_timer) xTimerStop(s_led_green_timer, 0);
     gpio_set_level(LED_GREEN_PIN, 0);
+    s_led_green_is_on = false;
 
     /* Bật đèn đỏ và kích hoạt/gia hạn bộ đếm 1 phút (60s) */
     gpio_set_level(LED_RED_PIN, 1);
+    s_led_red_is_on = true;
+    s_hw_state_dirty = true;
     if (s_led_red_timer) {
         xTimerReset(s_led_red_timer, 0);
     }
@@ -1043,15 +1082,23 @@ static void hw_test_task(void *pvParameters)
     /* Step 1: Green LED test (GPIO 41) */
     ESP_LOGI(TAG, "Hardware Self-Test: Green LED ON (GPIO %d)...", LED_GREEN_PIN);
     gpio_set_level(LED_GREEN_PIN, 1);
+    s_led_green_is_on = true;
+    s_hw_state_dirty = true;
     vTaskDelay(pdMS_TO_TICKS(1500));
     gpio_set_level(LED_GREEN_PIN, 0);
+    s_led_green_is_on = false;
+    s_hw_state_dirty = true;
     vTaskDelay(pdMS_TO_TICKS(300));
 
     /* Step 2: Red LED test (GPIO 42) */
     ESP_LOGI(TAG, "Hardware Self-Test: Red LED ON (GPIO %d)...", LED_RED_PIN);
     gpio_set_level(LED_RED_PIN, 1);
+    s_led_red_is_on = true;
+    s_hw_state_dirty = true;
     vTaskDelay(pdMS_TO_TICKS(1500));
     gpio_set_level(LED_RED_PIN, 0);
+    s_led_red_is_on = false;
+    s_hw_state_dirty = true;
     vTaskDelay(pdMS_TO_TICKS(300));
 
     /* Step 3: Buzzer test (GPIO 1) */
@@ -1881,7 +1928,7 @@ static void start_captive_portal(void)
     g_captive_portal_active = true;
     g_captive_stop_tick = 0;
     g_ap_client_count = 0;
-    g_ap_last_activity_tick = xTaskGetTickCount();
+    g_ap_last_activity_tick = 0;
 
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &ap_cfg));
@@ -1942,7 +1989,7 @@ static void init_wifi_sta(void)
     ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
     ESP_LOGI(TAG, "Wi-Fi STA initialized (WIFI_PS_NONE). Stored SSID: '%s' (%d profiles)", g_wifi_ssid, g_wifi_profile_count);
 
-    if (strlen(g_wifi_ssid) == 0) {
+    if (!g_wifi_connected) {
         start_captive_portal();
     }
 }
@@ -3096,7 +3143,7 @@ static esp_err_t qr_box_httpd_handler(httpd_req_t *req)
     if (g_scan_state_mutex) xSemaphoreGive(g_scan_state_mutex);
 
     char resp[128] = "{\"pts\":null}";
-    if (box_copy.valid && (xTaskGetTickCount() - box_copy.tick) < pdMS_TO_TICKS(1100)) {
+    if (box_copy.valid && (xTaskGetTickCount() - box_copy.tick) < pdMS_TO_TICKS(450)) {
         snprintf(resp, sizeof(resp),
                  "{\"ok\":%s,\"pts\":[%d,%d,%d,%d,%d,%d,%d,%d]}",
                  box_copy.decoded ? "true" : "false",
@@ -3136,7 +3183,7 @@ static esp_err_t status_httpd_handler(httpd_req_t *req)
     if (g_scan_state_mutex) xSemaphoreGive(g_scan_state_mutex);
 
     char box_frag[128] = "null";
-    if (box_copy.valid && (xTaskGetTickCount() - box_copy.tick) < pdMS_TO_TICKS(700)) {
+    if (box_copy.valid && (xTaskGetTickCount() - box_copy.tick) < pdMS_TO_TICKS(450)) {
         snprintf(box_frag, sizeof(box_frag),
                  "{\"ok\":%s,\"pts\":[%d,%d,%d,%d,%d,%d,%d,%d]}",
                  box_copy.decoded ? "true" : "false",
@@ -3270,6 +3317,7 @@ static bool parse_wifi_creds_from_req(httpd_req_t *req, char *ssid, size_t ssid_
 
 static esp_err_t wifi_cfg_httpd_handler(httpd_req_t *req)
 {
+    if (g_captive_portal_active) g_ap_last_activity_tick = xTaskGetTickCount();
     char ssid[33] = {0};
     char pass[65] = {0};
     if (!parse_wifi_creds_from_req(req, ssid, sizeof(ssid), pass, sizeof(pass))) {
@@ -4569,7 +4617,7 @@ static void standalone_qr_task(void *pvParameters)
                 }
                 bool pinned_now = s_pin_roi_enabled && src_w >= 640 && src_h >= 480;
                 lock_valid = !pinned_now && roi_active && src_w >= 640 && src_h >= 480 &&
-                             (xTaskGetTickCount() - roi_last_tick) < pdMS_TO_TICKS(1200);
+                             (xTaskGetTickCount() - roi_last_tick) < pdMS_TO_TICKS(500);
                 bool center_1to1 = (!pinned_now && !lock_valid && src_w >= 640 && src_h >= 480 && phase == 1U);
 
                 if (pinned_now || lock_valid || center_1to1) {
@@ -4761,21 +4809,37 @@ static void standalone_qr_task(void *pvParameters)
             char detected_code[128] = "";
             bool has_box = false;
             qr_box_state_t next_box = {0};
+
             for (int c_idx = 0; c_idx < count; c_idx++) {
                 quirc_extract(active_ctx, c_idx, qr_code);
-                if (!has_box && qw > 0 && qh > 0) {
-                    has_box = true;
-                    next_box.valid = true;
-                    next_box.decoded = false;
-                    next_box.tick = xTaskGetTickCount();
+                int cand_pts[8] = {0};
+                bool cand_ok = false;
+                if (qw > 0 && qh > 0) {
+                    int bmin_x = 1000, bmax_x = 0, bmin_y = 1000, bmax_y = 0;
                     for (int k = 0; k < 4; k++) {
                         int nx = used_roi_1to1 ? (((crop_x0 + qr_code->corners[k].x) * 1000) / src_w) : ((qr_code->corners[k].x * 1000) / qw);
                         int ny = used_roi_1to1 ? (((crop_y0 + qr_code->corners[k].y) * 1000) / src_h) : ((qr_code->corners[k].y * 1000) / qh);
                         if (nx < 0) nx = 0; else if (nx > 1000) nx = 1000;
                         if (ny < 0) ny = 0; else if (ny > 1000) ny = 1000;
-                        next_box.pts[k * 2] = nx;
-                        next_box.pts[k * 2 + 1] = ny;
+                        cand_pts[k * 2] = nx;
+                        cand_pts[k * 2 + 1] = ny;
+                        if (nx < bmin_x) bmin_x = nx;
+                        if (nx > bmax_x) bmax_x = nx;
+                        if (ny < bmin_y) bmin_y = ny;
+                        if (ny > bmax_y) bmax_y = ny;
                     }
+                    int bw = bmax_x - bmin_x;
+                    int bh = bmax_y - bmin_y;
+                    if (bw >= 30 && bh >= 30 && bw <= 940 && bh <= 940) {
+                        cand_ok = true;
+                    }
+                }
+                if (cand_ok && !has_box) {
+                    has_box = true;
+                    next_box.valid = true;
+                    next_box.decoded = false;
+                    next_box.tick = xTaskGetTickCount();
+                    memcpy(next_box.pts, cand_pts, sizeof(cand_pts));
                 }
                 quirc_decode_error_t qerr = quirc_decode(qr_code, qr_data);
                 if (qerr != QUIRC_SUCCESS) {
@@ -4783,18 +4847,12 @@ static void standalone_qr_task(void *pvParameters)
                     qerr = quirc_decode(qr_code, qr_data);
                 }
                 if (qerr == QUIRC_SUCCESS && qr_data->payload_len > 0) {
-                    if (qw > 0 && qh > 0) {
+                    if (cand_ok) {
+                        has_box = true;
                         next_box.valid = true;
                         next_box.decoded = true;
                         next_box.tick = xTaskGetTickCount();
-                        for (int k = 0; k < 4; k++) {
-                            int nx = used_roi_1to1 ? (((crop_x0 + qr_code->corners[k].x) * 1000) / src_w) : ((qr_code->corners[k].x * 1000) / qw);
-                            int ny = used_roi_1to1 ? (((crop_y0 + qr_code->corners[k].y) * 1000) / src_h) : ((qr_code->corners[k].y * 1000) / qh);
-                            if (nx < 0) nx = 0; else if (nx > 1000) nx = 1000;
-                            if (ny < 0) ny = 0; else if (ny > 1000) ny = 1000;
-                            next_box.pts[k * 2] = nx;
-                            next_box.pts[k * 2 + 1] = ny;
-                        }
+                        memcpy(next_box.pts, cand_pts, sizeof(cand_pts));
                     }
                     int plen = qr_data->payload_len;
                     if (plen >= QUIRC_MAX_PAYLOAD) plen = QUIRC_MAX_PAYLOAD - 1;
@@ -4804,47 +4862,123 @@ static void standalone_qr_task(void *pvParameters)
                 }
             }
 
-            /* Nếu chưa dựng đủ 3 góc lưới QR nhưng đã thấy >= 1 ô định vị (capstone),
-             * dựng khung cam ước lượng bao quanh các capstone để hiển thị nhận diện vị trí QR ngay lập tức! */
-            if (!has_box && active_ctx->num_capstones > 0 && qw > 0 && qh > 0) {
-                int min_x = 1000, max_x = 0, min_y = 1000, max_y = 0;
+            /* Chỉ dựng khung cam dự phòng khi chưa ghép đủ lưới QR nhưng có ít nhất 2 capstone
+             * hình vuông đồng nhất kích thước & khoảng cách hợp lệ của cùng 1 mã QR (tuyệt đối không ghim 1 capstone nhiễu). */
+            if (!has_box && active_ctx->num_capstones >= 2 && qw > 0 && qh > 0) {
+                typedef struct {
+                    int min_x, max_x, min_y, max_y;
+                    int cx, cy, sz;
+                } cap_norm_t;
+                cap_norm_t cands[16];
+                int valid_n = 0;
                 int cap_n = active_ctx->num_capstones;
                 if (cap_n > QUIRC_MAX_CAPSTONES) cap_n = QUIRC_MAX_CAPSTONES;
-                for (int ci = 0; ci < cap_n; ci++) {
+                for (int ci = 0; ci < cap_n && valid_n < 16; ci++) {
+                    int cmin_x = 1000, cmax_x = 0, cmin_y = 1000, cmax_y = 0;
                     for (int k = 0; k < 4; k++) {
                         int cx_px = active_ctx->capstones[ci].corners[k].x;
                         int cy_px = active_ctx->capstones[ci].corners[k].y;
                         int nx = used_roi_1to1 ? (((crop_x0 + cx_px) * 1000) / src_w) : ((cx_px * 1000) / qw);
                         int ny = used_roi_1to1 ? (((crop_y0 + cy_px) * 1000) / src_h) : ((cy_px * 1000) / qh);
-                        if (nx < min_x) min_x = nx;
-                        if (nx > max_x) max_x = nx;
-                        if (ny < min_y) min_y = ny;
-                        if (ny > max_y) max_y = ny;
+                        if (nx < 0) nx = 0; else if (nx > 1000) nx = 1000;
+                        if (ny < 0) ny = 0; else if (ny > 1000) ny = 1000;
+                        if (nx < cmin_x) cmin_x = nx;
+                        if (nx > cmax_x) cmax_x = nx;
+                        if (ny < cmin_y) cmin_y = ny;
+                        if (ny > cmax_y) cmax_y = ny;
+                    }
+                    int cw = cmax_x - cmin_x;
+                    int ch = cmax_y - cmin_y;
+                    if (cw >= 10 && ch >= 10 && cw <= 260 && ch <= 260 && cw * 2 >= ch && ch * 2 >= cw) {
+                        cands[valid_n].min_x = cmin_x;
+                        cands[valid_n].max_x = cmax_x;
+                        cands[valid_n].min_y = cmin_y;
+                        cands[valid_n].max_y = cmax_y;
+                        cands[valid_n].cx = (cmin_x + cmax_x) / 2;
+                        cands[valid_n].cy = (cmin_y + cmax_y) / 2;
+                        cands[valid_n].sz = (cw > ch) ? cw : ch;
+                        valid_n++;
                     }
                 }
-                if (min_x <= max_x && min_y <= max_y) {
-                    if (cap_n == 1) {
-                        int cw = max_x - min_x;
-                        int ch = max_y - min_y;
-                        int expand = (cw > ch ? cw : ch) * 2;
-                        if (expand < 90) expand = 90;
-                        min_x -= expand / 2;
-                        min_y -= expand / 2;
-                        max_x += expand;
-                        max_y += expand;
+
+                int best_i = -1, best_j = -1, best_k = -1;
+                int best_score = 0x7fffffff;
+                for (int i = 0; i < valid_n; i++) {
+                    for (int j = i + 1; j < valid_n; j++) {
+                        int sz_min = (cands[i].sz < cands[j].sz) ? cands[i].sz : cands[j].sz;
+                        int sz_max = (cands[i].sz > cands[j].sz) ? cands[i].sz : cands[j].sz;
+                        if (sz_max > sz_min * 2) continue;
+                        int avg_sz = (cands[i].sz + cands[j].sz) / 2;
+                        int dx = cands[i].cx - cands[j].cx;
+                        int dy = cands[i].cy - cands[j].cy;
+                        int dist2 = dx * dx + dy * dy;
+                        int d_min = (avg_sz * 14) / 10;
+                        int d_max = avg_sz * 10;
+                        if (d_max > 650) d_max = 650;
+                        if (dist2 < d_min * d_min || dist2 > d_max * d_max) continue;
+
+                        int k_match = -1;
+                        for (int k = 0; k < valid_n; k++) {
+                            if (k == i || k == j) continue;
+                            int k_min = (cands[k].sz < sz_min) ? cands[k].sz : sz_min;
+                            int k_max = (cands[k].sz > sz_max) ? cands[k].sz : sz_max;
+                            if (k_max > k_min * 2) continue;
+                            int dkx = cands[k].cx - cands[i].cx;
+                            int dky = cands[k].cy - cands[i].cy;
+                            int dk2 = dkx * dkx + dky * dky;
+                            if (dk2 >= d_min * d_min && dk2 <= d_max * d_max) {
+                                k_match = k;
+                                break;
+                            }
+                        }
+                        int score = dist2 - (k_match >= 0 ? 500000 : 0);
+                        if (score < best_score) {
+                            best_score = score;
+                            best_i = i;
+                            best_j = j;
+                            best_k = k_match;
+                        }
                     }
-                    if (min_x < 0) min_x = 0;
-                    if (min_y < 0) min_y = 0;
-                    if (max_x > 1000) max_x = 1000;
-                    if (max_y > 1000) max_y = 1000;
-                    has_box = true;
-                    next_box.valid = true;
-                    next_box.decoded = false;
-                    next_box.tick = xTaskGetTickCount();
-                    next_box.pts[0] = min_x; next_box.pts[1] = min_y;
-                    next_box.pts[2] = max_x; next_box.pts[3] = min_y;
-                    next_box.pts[4] = max_x; next_box.pts[5] = max_y;
-                    next_box.pts[6] = min_x; next_box.pts[7] = max_y;
+                }
+
+                /* Với ảnh đã adaptive threshold (phase 2), yêu cầu 3 capstone đồng nhất hoặc đang bám sẵn để tránh nhiễu */
+                bool allow_pair = (best_k >= 0) || (phase != 2U) || s_qr_box.valid;
+                if (best_i >= 0 && best_j >= 0 && allow_pair) {
+                    int min_x = (cands[best_i].min_x < cands[best_j].min_x) ? cands[best_i].min_x : cands[best_j].min_x;
+                    int max_x = (cands[best_i].max_x > cands[best_j].max_x) ? cands[best_i].max_x : cands[best_j].max_x;
+                    int min_y = (cands[best_i].min_y < cands[best_j].min_y) ? cands[best_i].min_y : cands[best_j].min_y;
+                    int max_y = (cands[best_i].max_y > cands[best_j].max_y) ? cands[best_i].max_y : cands[best_j].max_y;
+                    if (best_k >= 0) {
+                        if (cands[best_k].min_x < min_x) min_x = cands[best_k].min_x;
+                        if (cands[best_k].max_x > max_x) max_x = cands[best_k].max_x;
+                        if (cands[best_k].min_y < min_y) min_y = cands[best_k].min_y;
+                        if (cands[best_k].max_y > max_y) max_y = cands[best_k].max_y;
+                    } else {
+                        int span_w = max_x - min_x;
+                        int span_h = max_y - min_y;
+                        int avg_sz = (cands[best_i].sz + cands[best_j].sz) / 2;
+                        if (span_w > span_h * 2 && span_h < avg_sz * 2) {
+                            int pad_y = span_w - span_h;
+                            if (max_y + pad_y <= 1000) max_y += pad_y;
+                            else if (min_y - pad_y >= 0) min_y -= pad_y;
+                        } else if (span_h > span_w * 2 && span_w < avg_sz * 2) {
+                            int pad_x = span_h - span_w;
+                            if (max_x + pad_x <= 1000) max_x += pad_x;
+                            else if (min_x - pad_x >= 0) min_x -= pad_x;
+                        }
+                    }
+                    int bw = max_x - min_x;
+                    int bh = max_y - min_y;
+                    if (bw >= 30 && bh >= 30 && bw <= 750 && bh <= 750) {
+                        has_box = true;
+                        next_box.valid = true;
+                        next_box.decoded = false;
+                        next_box.tick = xTaskGetTickCount();
+                        next_box.pts[0] = min_x; next_box.pts[1] = min_y;
+                        next_box.pts[2] = max_x; next_box.pts[3] = min_y;
+                        next_box.pts[4] = max_x; next_box.pts[5] = max_y;
+                        next_box.pts[6] = min_x; next_box.pts[7] = max_y;
+                    }
                 }
             }
 
@@ -4889,6 +5023,27 @@ static void standalone_qr_task(void *pvParameters)
                         int rcount = quirc_count(active_ctx);
                         for (int c_idx = 0; c_idx < rcount; c_idx++) {
                             quirc_extract(active_ctx, c_idx, qr_code);
+                            if (c_idx == 0) {
+                                int rmin_x = 1000, rmax_x = 0, rmin_y = 1000, rmax_y = 0;
+                                int rpts[8] = {0};
+                                for (int k = 0; k < 4; k++) {
+                                    int nx = ((x0 + qr_code->corners[k].x) * 1000) / src_w;
+                                    int ny = ((y0 + qr_code->corners[k].y) * 1000) / src_h;
+                                    if (nx < 0) nx = 0; else if (nx > 1000) nx = 1000;
+                                    if (ny < 0) ny = 0; else if (ny > 1000) ny = 1000;
+                                    rpts[k * 2] = nx;
+                                    rpts[k * 2 + 1] = ny;
+                                    if (nx < rmin_x) rmin_x = nx;
+                                    if (nx > rmax_x) rmax_x = nx;
+                                    if (ny < rmin_y) rmin_y = ny;
+                                    if (ny > rmax_y) rmax_y = ny;
+                                }
+                                if ((rmax_x - rmin_x) >= 30 && (rmax_y - rmin_y) >= 30) {
+                                    next_box.valid = true;
+                                    next_box.tick = xTaskGetTickCount();
+                                    memcpy(next_box.pts, rpts, sizeof(rpts));
+                                }
+                            }
                             quirc_decode_error_t qerr = quirc_decode(qr_code, qr_data);
                             if (qerr != QUIRC_SUCCESS) {
                                 quirc_flip(qr_code);
@@ -4956,7 +5111,7 @@ static void standalone_qr_task(void *pvParameters)
             if (g_scan_state_mutex) xSemaphoreTake(g_scan_state_mutex, portMAX_DELAY);
             if (has_box) {
                 s_qr_box = next_box;
-            } else if (s_qr_box.valid && (xTaskGetTickCount() - s_qr_box.tick) > pdMS_TO_TICKS(1100)) {
+            } else if (s_qr_box.valid && (xTaskGetTickCount() - s_qr_box.tick) > pdMS_TO_TICKS(450)) {
                 s_qr_box.valid = false;
             }
             if (g_scan_state_mutex) xSemaphoreGive(g_scan_state_mutex);
@@ -5117,15 +5272,27 @@ static void execute_remote_iot_command(const char *json)
         int st = 1;
         extract_json_int(pjson, "state", &st);
         led_set_green_direct(st ? 1 : 0);
-        char data_json[48];
-        snprintf(data_json, sizeof(data_json), "{\"state\":%d}", st ? 1 : 0);
+        char data_json[140];
+        snprintf(data_json, sizeof(data_json),
+                 "{\"state\":%d,\"led_green\":%s,\"led_red\":%s,\"gate_state\":\"%s\",\"ir_testing\":%s}",
+                 st ? 1 : 0,
+                 s_led_green_is_on ? "true" : "false",
+                 s_led_red_is_on ? "true" : "false",
+                 s_servo_gate_is_open ? "OPEN" : "CLOSED",
+                 s_gate_ir_testing ? "true" : "false");
         send_remote_command_ack(cmd_id, command, true, st ? "Green LED ON" : "Green LED OFF", data_json);
     } else if (strcmp(command, "TEST_LED_RED") == 0) {
         int st = 1;
         extract_json_int(pjson, "state", &st);
         led_set_red_direct(st ? 1 : 0);
-        char data_json[48];
-        snprintf(data_json, sizeof(data_json), "{\"state\":%d}", st ? 1 : 0);
+        char data_json[140];
+        snprintf(data_json, sizeof(data_json),
+                 "{\"state\":%d,\"led_green\":%s,\"led_red\":%s,\"gate_state\":\"%s\",\"ir_testing\":%s}",
+                 st ? 1 : 0,
+                 s_led_green_is_on ? "true" : "false",
+                 s_led_red_is_on ? "true" : "false",
+                 s_servo_gate_is_open ? "OPEN" : "CLOSED",
+                 s_gate_ir_testing ? "true" : "false");
         send_remote_command_ack(cmd_id, command, true, st ? "Red LED ON" : "Red LED OFF", data_json);
     } else if (strcmp(command, "TEST_BUZZER") == 0) {
         int dur = 150;
@@ -5145,18 +5312,29 @@ static void execute_remote_iot_command(const char *json)
         extract_json_int(pjson, "angle", &angle);
 
         if (strcmp(action, "close") == 0 || (action[0] == '\0' && angle <= 0)) {
+            s_gate_ir_testing = false;
             servo_trigger_gate_close();
-            send_remote_command_ack(cmd_id, command, true, "Dong cong (Servo 360)", "{\"action\":\"close\",\"angle\":0}");
+            send_remote_command_ack(cmd_id, command, true, "Dong cong (Servo 360)",
+                                    "{\"action\":\"close\",\"angle\":0,\"gate_state\":\"CLOSED\",\"ir_testing\":false}");
         } else if (strcmp(action, "stop") == 0) {
+            s_gate_ir_testing = false;
             servo_trigger_stop();
-            send_remote_command_ack(cmd_id, command, true, "Dung Servo 360", "{\"action\":\"stop\"}");
+            char data_json[96];
+            snprintf(data_json, sizeof(data_json),
+                     "{\"action\":\"stop\",\"gate_state\":\"%s\",\"ir_testing\":false}",
+                     s_servo_gate_is_open ? "OPEN" : "CLOSED");
+            send_remote_command_ack(cmd_id, command, true, "Dung Servo 360", data_json);
         } else if (strcmp(action, "open_15s") == 0 || strcmp(action, "open_auto") == 0) {
+            s_gate_ir_testing = true;
             servo_trigger_gate_open();
             led_trigger_green_ok();
-            send_remote_command_ack(cmd_id, command, true, "Test mo cong nhu quet ve (theo IR)", "{\"action\":\"open_15s\",\"angle\":85}");
+            send_remote_command_ack(cmd_id, command, true, "Test mo cong nhu quet ve (theo IR)",
+                                    "{\"action\":\"open_15s\",\"angle\":85,\"gate_state\":\"OPEN\",\"ir_testing\":true,\"led_green\":true,\"led_red\":false}");
         } else {
+            s_gate_ir_testing = false;
             servo_trigger_manual_open();
-            send_remote_command_ack(cmd_id, command, true, "Mo cong (Servo 360)", "{\"action\":\"open\",\"angle\":85}");
+            send_remote_command_ack(cmd_id, command, true, "Mo cong (Servo 360)",
+                                    "{\"action\":\"open\",\"angle\":85,\"gate_state\":\"OPEN\",\"ir_testing\":false}");
         }
     } else if (strcmp(command, "TEST_IR") == 0) {
         bool detected = is_ir_obstacle_detected();
@@ -5188,12 +5366,11 @@ static void execute_remote_iot_command(const char *json)
         if (ssid[0] == '\0') {
             send_remote_command_ack(cmd_id, command, false, "Thieu ten mang Wi-Fi (SSID)", "{}");
         } else {
-            save_wifi_config(ssid, pass);
             char esc_ssid[96] = "";
             json_escape_copy(ssid, esc_ssid, sizeof(esc_ssid));
             char data_json[160];
             snprintf(data_json, sizeof(data_json), "{\"ssid\":\"%s\",\"reconnecting\":true}", esc_ssid);
-            send_remote_command_ack(cmd_id, command, true, "Da luu Wi-Fi, thiet bi dang ket noi lai...", data_json);
+            send_remote_command_ack(cmd_id, command, true, "Thiet bi dang thu ket noi Wi-Fi moi...", data_json);
 
             remote_wifi_req_t *wreq = (remote_wifi_req_t *)calloc(1, sizeof(remote_wifi_req_t));
             if (wreq) {
@@ -5527,7 +5704,7 @@ static void iot_remote_stream_task(void *pvParameters)
         if (g_scan_state_mutex) xSemaphoreGive(g_scan_state_mutex);
 
         char qr_hdr[96] = "none";
-        if (box_copy.valid && (xTaskGetTickCount() - box_copy.tick) < pdMS_TO_TICKS(1100)) {
+        if (box_copy.valid && (xTaskGetTickCount() - box_copy.tick) < pdMS_TO_TICKS(450)) {
             snprintf(qr_hdr, sizeof(qr_hdr), "%d,%d,%d,%d,%d,%d,%d,%d,%d",
                      box_copy.decoded ? 1 : 0,
                      box_copy.pts[0], box_copy.pts[1], box_copy.pts[2], box_copy.pts[3],
@@ -5571,6 +5748,63 @@ static void iot_remote_stream_task(void *pvParameters)
     }
 }
 
+static bool s_last_sent_hw_valid = false;
+static bool s_last_sent_led_green = false;
+static bool s_last_sent_led_red = false;
+static bool s_last_sent_gate_open = false;
+static bool s_last_sent_ir_testing = false;
+
+static void iot_push_hardware_state_now(void)
+{
+    if (!g_wifi_connected || !is_valid_iot_url(g_iot_base_url) || !is_iot_device_paired_active()) {
+        return;
+    }
+
+    bool led_g = s_led_green_is_on;
+    bool led_r = s_led_red_is_on;
+    bool gate_open = s_servo_gate_is_open;
+    bool ir_test = s_gate_ir_testing;
+    s_hw_state_dirty = false;
+
+    if (s_last_sent_hw_valid &&
+        s_last_sent_led_green == led_g &&
+        s_last_sent_led_red == led_r &&
+        s_last_sent_gate_open == gate_open &&
+        s_last_sent_ir_testing == ir_test) {
+        return;
+    }
+
+    char url[256], dev_id[64], dev_sec[160];
+    build_iot_url("/devices/state", url, sizeof(url));
+    if (g_iot_mutex) xSemaphoreTake(g_iot_mutex, portMAX_DELAY);
+    snprintf(dev_id, sizeof(dev_id), "%s", g_iot_device_id);
+    snprintf(dev_sec, sizeof(dev_sec), "%s", g_iot_device_secret);
+    if (g_iot_mutex) xSemaphoreGive(g_iot_mutex);
+
+    char state_body[192];
+    snprintf(state_body, sizeof(state_body),
+             "{\"led_green\":%s,\"led_red\":%s,\"gate_state\":\"%s\",\"ir_testing\":%s}",
+             led_g ? "true" : "false",
+             led_r ? "true" : "false",
+             gate_open ? "OPEN" : "CLOSED",
+             ir_test ? "true" : "false");
+
+    char state_resp[256] = "";
+    int code = -1;
+    esp_err_t err = esp32_http_json_request(HTTP_METHOD_POST, url, state_body,
+                                            NULL, NULL, dev_id, dev_sec,
+                                            state_resp, sizeof(state_resp), &code);
+    if (err == ESP_OK && (code == 200 || code == 201)) {
+        s_last_sent_hw_valid = true;
+        s_last_sent_led_green = led_g;
+        s_last_sent_led_red = led_r;
+        s_last_sent_gate_open = gate_open;
+        s_last_sent_ir_testing = ir_test;
+    } else {
+        s_hw_state_dirty = true;
+    }
+}
+
 static void iot_wait_interruptible_ms(uint32_t total_ms)
 {
     uint32_t elapsed = 0;
@@ -5579,7 +5813,10 @@ static void iot_wait_interruptible_ms(uint32_t total_ms)
             g_iot_force_sync = false;
             return;
         }
-        uint32_t step = (total_ms - elapsed) > 400 ? 400 : (total_ms - elapsed);
+        if (s_hw_state_dirty) {
+            iot_push_hardware_state_now();
+        }
+        uint32_t step = (total_ms - elapsed) > 200 ? 200 : (total_ms - elapsed);
         vTaskDelay(pdMS_TO_TICKS(step));
         elapsed += step;
     }
@@ -5666,7 +5903,7 @@ static void iot_device_task(void *pvParameters)
 {
     (void)pvParameters;
     char *resp = (char *)malloc(2048);
-    char *body = (char *)malloc(512);
+    char *body = (char *)malloc(768);
     if (!resp || !body) {
         free(resp);
         free(body);
@@ -5702,18 +5939,29 @@ static void iot_device_task(void *pvParameters)
             uint32_t uptime_sec = (uint32_t)(esp_timer_get_time() / 1000000ULL);
             char esc_wifi_ssid[96] = "";
             json_escape_copy(g_wifi_ssid, esc_wifi_ssid, sizeof(esc_wifi_ssid));
+            bool hb_led_g = s_led_green_is_on;
+            bool hb_led_r = s_led_red_is_on;
+            bool hb_gate_open = s_servo_gate_is_open;
+            bool hb_ir_test = s_gate_ir_testing;
+
             if (send_override) {
-                snprintf(body, 512,
+                snprintf(body, 768,
                          "{\"rssi\":%d,\"ip\":\"%s\",\"wifi_ssid\":\"%s\",\"free_heap\":%lu,\"uptime_sec\":%lu,\"firmware_version\":\"%s\","
+                         "\"led_green\":%s,\"led_red\":%s,\"gate_state\":\"%s\",\"ir_testing\":%s,"
                          "\"auto_confirm_override\":%s,\"base_config_version\":%d}",
                          (int)g_wifi_rssi, g_wifi_ip, esc_wifi_ssid, (unsigned long)free_heap,
                          (unsigned long)uptime_sec, EVENTHUB_FIRMWARE_VERSION,
+                         hb_led_g ? "true" : "false", hb_led_r ? "true" : "false",
+                         hb_gate_open ? "OPEN" : "CLOSED", hb_ir_test ? "true" : "false",
                          desired_auto ? "true" : "false", base_ver);
             } else {
-                snprintf(body, 512,
-                         "{\"rssi\":%d,\"ip\":\"%s\",\"wifi_ssid\":\"%s\",\"free_heap\":%lu,\"uptime_sec\":%lu,\"firmware_version\":\"%s\"}",
+                snprintf(body, 768,
+                         "{\"rssi\":%d,\"ip\":\"%s\",\"wifi_ssid\":\"%s\",\"free_heap\":%lu,\"uptime_sec\":%lu,\"firmware_version\":\"%s\","
+                         "\"led_green\":%s,\"led_red\":%s,\"gate_state\":\"%s\",\"ir_testing\":%s}",
                          (int)g_wifi_rssi, g_wifi_ip, esc_wifi_ssid, (unsigned long)free_heap,
-                         (unsigned long)uptime_sec, EVENTHUB_FIRMWARE_VERSION);
+                         (unsigned long)uptime_sec, EVENTHUB_FIRMWARE_VERSION,
+                         hb_led_g ? "true" : "false", hb_led_r ? "true" : "false",
+                         hb_gate_open ? "OPEN" : "CLOSED", hb_ir_test ? "true" : "false");
             }
 
             int http_code = -1;
@@ -5722,6 +5970,15 @@ static void iot_device_task(void *pvParameters)
                                                     NULL, NULL, dev_id, dev_sec,
                                                     resp, 2048, &http_code);
             if (err == ESP_OK && (http_code == 200 || http_code == 201)) {
+                s_last_sent_hw_valid = true;
+                s_last_sent_led_green = hb_led_g;
+                s_last_sent_led_red = hb_led_r;
+                s_last_sent_gate_open = hb_gate_open;
+                s_last_sent_ir_testing = hb_ir_test;
+                if (s_led_green_is_on == hb_led_g && s_led_red_is_on == hb_led_r &&
+                    s_servo_gate_is_open == hb_gate_open && s_gate_ir_testing == hb_ir_test) {
+                    s_hw_state_dirty = false;
+                }
                 bool toggled_midflight = (send_override && g_auto_confirm != desired_auto);
                 bool cfg_applied = false;
                 bool has_applied = extract_json_bool(resp, "config_applied", &cfg_applied);
@@ -6008,7 +6265,7 @@ static void uart_cmd_task(void *pvParameters)
             stop_captive_portal();
         }
         if (!g_wifi_connected && !g_captive_portal_active &&
-            (g_wifi_bg_fails >= 3 || g_wifi_ssid[0] == '\0')) {
+            (g_wifi_bg_fails >= 1 || g_wifi_ssid[0] == '\0')) {
             start_captive_portal();
         }
         if (g_wifi_connecting_now && (now - g_wifi_last_attempt_tick) > pdMS_TO_TICKS(12000)) {
@@ -6018,11 +6275,12 @@ static void uart_cmd_task(void *pvParameters)
         }
 
         bool captive_user_busy = g_captive_portal_active &&
-                                 (g_ap_client_count > 0 || (now - g_ap_last_activity_tick) < pdMS_TO_TICKS(60000));
-        uint32_t retry_interval_ms = g_captive_portal_active ? 30000 : 4000;
+                                 (g_ap_last_activity_tick != 0) &&
+                                 ((now - g_ap_last_activity_tick) < pdMS_TO_TICKS(15000));
+        uint32_t retry_interval_ms = g_captive_portal_active ? ((g_ap_client_count > 0) ? 12000 : 6000) : 4000;
         if (!captive_user_busy && !g_wifi_connected && !g_wifi_is_reconfiguring && !g_wifi_user_connecting &&
             !g_wifi_connecting_now && (now - g_wifi_last_attempt_tick) > pdMS_TO_TICKS(retry_interval_ms)) {
-            if (g_wifi_ssid[0] != '\0' || g_wifi_profile_count > 0) {
+            if (g_wifi_profile_count > 0) {
                 wifi_ap_record_t *ap_records = NULL;
                 uint16_t ap_num = 0;
                 esp_err_t sc_res = perform_sta_wifi_scan(&ap_records, &ap_num);
@@ -6031,13 +6289,9 @@ static void uart_cmd_task(void *pvParameters)
                     int best_rssi = -128;
                     int alt_idx = -1;
                     int alt_rssi = -128;
-                    bool current_in_range = false;
 
                     for (uint16_t a = 0; a < ap_num; a++) {
                         const char *ap_ssid = (const char *)ap_records[a].ssid;
-                        if (g_wifi_ssid[0] != '\0' && strcmp(ap_ssid, g_wifi_ssid) == 0) {
-                            current_in_range = true;
-                        }
                         for (int p = 0; p < g_wifi_profile_count; p++) {
                             if (g_wifi_profiles[p].ssid[0] == '\0') continue;
                             if (strcmp(ap_ssid, g_wifi_profiles[p].ssid) == 0) {
@@ -6062,7 +6316,8 @@ static void uart_cmd_task(void *pvParameters)
                     }
 
                     if (chosen >= 0) {
-                        if (strcmp(g_wifi_profiles[chosen].ssid, g_wifi_ssid) != 0) {
+                        if (strcmp(g_wifi_profiles[chosen].ssid, g_wifi_ssid) != 0 ||
+                            strcmp(g_wifi_profiles[chosen].pass, g_wifi_pass) != 0) {
                             wifi_config_t wcfg;
                             snprintf(g_wifi_ssid, sizeof(g_wifi_ssid), "%s", g_wifi_profiles[chosen].ssid);
                             snprintf(g_wifi_pass, sizeof(g_wifi_pass), "%s", g_wifi_profiles[chosen].pass);
@@ -6073,14 +6328,11 @@ static void uart_cmd_task(void *pvParameters)
                         }
                         g_wifi_retry_count = 0;
                         trigger_sta_connect();
-                    } else if (current_in_range && g_wifi_ssid[0] != '\0') {
-                        g_wifi_retry_count = 0;
-                        trigger_sta_connect();
                     } else {
-                        /* Không có mạng Wi-Fi đã lưu nào trong vùng phủ sóng -> Không spam kết nối, bật Captive Portal */
+                        /* Không có mạng Wi-Fi đã lưu nào trong vùng phủ sóng -> Không spam kết nối, giữ Captive Portal */
                         g_wifi_bg_fails++;
                         g_wifi_last_attempt_tick = xTaskGetTickCount();
-                        ESP_LOGW(TAG, "No saved Wi-Fi in range (scanned %u APs). Skipping connect.", (unsigned)ap_num);
+                        ESP_LOGW(TAG, "No saved Wi-Fi in range (scanned %u APs). Keeping Captive Portal active.", (unsigned)ap_num);
                         if (!g_captive_portal_active) {
                             start_captive_portal();
                         }
